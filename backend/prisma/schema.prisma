@@ -1,0 +1,471 @@
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+generator client {
+  provider             = "prisma-client-py"
+  interface            = "asyncio"
+  recursive_type_depth = 5
+  output               = "../prisma_client"
+}
+
+
+
+// ─── Enums ─────────────────────────────────────────────────────────────────
+
+// ─── Models ────────────────────────────────────────────────────────────────
+
+model Club {
+  id               String           @id @default(cuid())
+  name             String
+  slug             String           @unique
+  description      String?
+  location         String
+  country          String           @default("ES")
+  timezone         String           @default("Europe/Madrid")
+  subscriptionTier String @default("FREE")
+  settings         String             @default("{}")
+  logoUrl          String?
+  apiKey           String           @unique @default(cuid())
+  isActive         Boolean          @default(true)
+  ownerId          String
+  createdAt        DateTime         @default(now())
+  updatedAt        DateTime         @updatedAt
+
+  owner       User          @relation("ClubOwner", fields: [ownerId], references: [id])
+  courts      Court[]
+  members     ClubMember[]
+  matches     Match[]
+  reports     Report[]
+  invitations Invitation[]
+
+  @@index([slug])
+  @@index([ownerId])
+  @@index([apiKey])
+  @@map("clubs")
+}
+
+model User {
+  id             String    @id @default(cuid())
+  email          String    @unique
+  passwordHash   String
+  name           String
+  avatarUrl      String?
+  isActive       Boolean   @default(true)
+  isVerified     Boolean   @default(false)
+  isSuperAdmin   Boolean   @default(false)
+  refreshTokens  String    @default("[]")
+  resetToken     String?
+  resetTokenExp  DateTime?
+  lastLoginAt    DateTime?
+  createdAt      DateTime  @default(now())
+  updatedAt      DateTime  @updatedAt
+
+  ownedClubs     Club[]         @relation("ClubOwner")
+  clubMemberships ClubMember[]
+  notifications  Notification[]
+
+  @@index([email])
+  @@map("users")
+}
+
+model ClubMember {
+  id        String     @id @default(cuid())
+  clubId    String
+  userId    String
+  role      String @default("PLAYER")
+  joinedAt  DateTime   @default(now())
+
+  club Club @relation(fields: [clubId], references: [id], onDelete: Cascade)
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([clubId, userId])
+  @@index([clubId])
+  @@index([userId])
+  @@map("club_members")
+}
+
+model Invitation {
+  id        String    @id @default(cuid())
+  clubId    String
+  email     String
+  role      String @default("PLAYER")
+  token     String    @unique @default(cuid())
+  expiresAt DateTime
+  acceptedAt DateTime?
+  createdAt DateTime  @default(now())
+
+  club Club @relation(fields: [clubId], references: [id], onDelete: Cascade)
+
+  @@index([clubId])
+  @@index([token])
+  @@map("invitations")
+}
+
+model Court {
+  id             String      @id @default(cuid())
+  clubId         String
+  name           String
+  surfaceType    String @default("ARTIFICIAL_GRASS")
+  dimensions     String        @default("{\"length\": 20, \"width\": 10}")
+  lightingConfig String        @default("{}")
+  cameraConfig   String        @default("{}")
+  isActive       Boolean     @default(true)
+  createdAt      DateTime    @default(now())
+  updatedAt      DateTime    @updatedAt
+
+  club    Club    @relation(fields: [clubId], references: [id], onDelete: Cascade)
+  matches Match[]
+
+  @@index([clubId])
+  @@map("courts")
+}
+
+model Member {
+  id              String    @id @default(cuid())
+  clubId          String
+  userId          String?
+  email           String
+  phone           String?
+  name            String
+  dateOfBirth     DateTime?
+  skillLevel      Float?    @default(0.0)
+  nationalityCode String?
+  handedness      String?   @default("right")
+  faceEmbedding   String?
+  profileImageUrl String?
+  metadata        String      @default("{}")
+  isActive        Boolean   @default(true)
+  createdAt       DateTime  @default(now())
+  updatedAt       DateTime  @updatedAt
+
+  matchPlayers          MatchPlayer[]
+  playerTracking        PlayerTracking[]
+  playerStatistics      PlayerStatistics[]
+  matchEvents           MatchEvent[]
+  faceRecognitionLogs   FaceRecognitionLog[]
+  highlights            HighlightPlayer[]
+
+  @@index([clubId])
+  @@index([email])
+  @@map("members")
+}
+
+model Match {
+  id              String          @id @default(cuid())
+  clubId          String
+  courtId         String
+  title           String?
+  scheduledAt     DateTime
+  startedAt       DateTime?
+  endedAt         DateTime?
+  status          String     @default("SCHEDULED")
+  videoSourceType String @default("UPLOAD")
+  videoUrl        String?
+  rtmpKey         String?         @unique
+  duration        Int?
+  resolution      String?
+  fps             Float?
+  metadata        String            @default("{}")
+  createdAt       DateTime        @default(now())
+  updatedAt       DateTime        @updatedAt
+
+  club             Club               @relation(fields: [clubId], references: [id])
+  court            Court              @relation(fields: [courtId], references: [id])
+  players          MatchPlayer[]
+  videoStream      VideoStream?
+  cvJob            CVProcessingJob?
+  ballTrajectories BallTrajectory[]
+  playerTracking   PlayerTracking[]
+  events           MatchEvent[]
+  rallies          Rally[]
+  statistics       PlayerStatistics[]
+  highlights       Highlight[]
+  faceRecognitionLogs FaceRecognitionLog[]
+
+  @@index([clubId])
+  @@index([courtId])
+  @@index([status])
+  @@index([scheduledAt])
+  @@map("matches")
+}
+
+model MatchPlayer {
+  id          String  @id @default(cuid())
+  matchId     String
+  memberId    String
+  teamNumber  Int
+  position    String?
+  isSubstitute Boolean @default(false)
+
+  match  Match  @relation(fields: [matchId], references: [id], onDelete: Cascade)
+  member Member @relation(fields: [memberId], references: [id], onDelete: Cascade)
+
+  @@unique([matchId, memberId])
+  @@index([matchId])
+  @@map("match_players")
+}
+
+model VideoStream {
+  id            String    @id @default(cuid())
+  matchId       String    @unique
+  streamUrl     String
+  qualityLevels String      @default("[]")
+  isLive        Boolean   @default(false)
+  startedAt     DateTime?
+  endedAt       DateTime?
+  filePath      String?
+  fileSize      BigInt?
+  checksum      String?
+  createdAt     DateTime  @default(now())
+
+  match Match @relation(fields: [matchId], references: [id], onDelete: Cascade)
+
+  @@map("video_streams")
+}
+
+model CVProcessingJob {
+  id                String      @id @default(cuid())
+  matchId           String      @unique
+  status            String @default("QUEUED")
+  progressPercentage Float      @default(0.0)
+  currentStage      String?
+  totalFrames       Int?
+  processedFrames   Int?
+  errorMessage      String?
+  celeryTaskId      String?
+  config            String        @default("{}")
+  startedAt         DateTime?
+  completedAt       DateTime?
+  createdAt         DateTime    @default(now())
+  updatedAt         DateTime    @updatedAt
+
+  match Match @relation(fields: [matchId], references: [id], onDelete: Cascade)
+
+  @@index([status])
+  @@map("cv_processing_jobs")
+}
+
+model BallTrajectory {
+  id          String   @id @default(cuid())
+  matchId     String
+  frameNumber Int
+  timestamp   DateTime
+  x           Float
+  y           Float
+  z           Float?
+  speed       Float?
+  acceleration Float?
+  isVisible   Boolean  @default(true)
+  confidence  Float    @default(1.0)
+  createdAt   DateTime @default(now())
+
+  match Match @relation(fields: [matchId], references: [id], onDelete: Cascade)
+
+  @@index([matchId, frameNumber])
+  @@index([matchId, timestamp])
+  @@map("ball_trajectories")
+}
+
+model PlayerTracking {
+  id              String   @id @default(cuid())
+  matchId         String
+  memberId        String?
+  trackingId      Int
+  frameNumber     Int
+  timestamp       DateTime
+  x               Float
+  y               Float
+  speed           Float?
+  distanceCovered Float?
+  poseKeypoints   String?
+  boundingBox     String?
+  teamNumber      Int?
+  createdAt       DateTime @default(now())
+
+  match  Match   @relation(fields: [matchId], references: [id], onDelete: Cascade)
+  member Member? @relation(fields: [memberId], references: [id])
+
+  @@index([matchId, frameNumber])
+  @@index([matchId, memberId])
+  @@map("player_tracking")
+}
+
+model MatchEvent {
+  id           String    @id @default(cuid())
+  matchId      String
+  memberId     String?
+  timestamp    DateTime
+  frameNumber  Int?
+  eventType    String
+  ballPosition String?
+  outcome      String?
+  confidence   Float     @default(1.0)
+  metadata     String      @default("{}")
+  rallyId      String?
+  createdAt    DateTime  @default(now())
+
+  match  Match   @relation(fields: [matchId], references: [id], onDelete: Cascade)
+  member Member? @relation(fields: [memberId], references: [id])
+  rally  Rally?  @relation(fields: [rallyId], references: [id])
+
+  @@index([matchId, timestamp])
+  @@index([matchId, eventType])
+  @@map("match_events")
+}
+
+model Rally {
+  id             String   @id @default(cuid())
+  matchId        String
+  startTimestamp DateTime
+  endTimestamp   DateTime
+  durationMs     Int
+  shotCount      Int      @default(0)
+  winnerId       String?
+  rallyType      String?
+  metadata       String     @default("{}")
+  createdAt      DateTime @default(now())
+
+  match  Match        @relation(fields: [matchId], references: [id], onDelete: Cascade)
+  events MatchEvent[]
+
+  @@index([matchId])
+  @@map("rallies")
+}
+
+model PlayerStatistics {
+  id                String  @id @default(cuid())
+  memberId          String
+  matchId           String
+  totalDistance     Float?
+  avgSpeed          Float?
+  maxSpeed          Float?
+  caloriesBurned    Float?
+  shotsHit          Int     @default(0)
+  shotsMissed       Int     @default(0)
+  winners           Int     @default(0)
+  unforcedErrors    Int     @default(0)
+  aces              Int     @default(0)
+  doubleFaults      Int     @default(0)
+  breakPointsWon    Int     @default(0)
+  positionHeatmap   String?
+  shotPlacement     String?
+  performanceScore  Float?
+  consistencyIndex  Float?
+  aggressionIndex   Float?
+  createdAt         DateTime @default(now())
+  updatedAt         DateTime @updatedAt
+
+  member Member @relation(fields: [memberId], references: [id])
+  match  Match  @relation(fields: [matchId], references: [id], onDelete: Cascade)
+
+  @@unique([memberId, matchId])
+  @@index([memberId])
+  @@index([matchId])
+  @@map("player_statistics")
+}
+
+model Highlight {
+  id             String        @id @default(cuid())
+  matchId        String
+  startTimestamp DateTime
+  endTimestamp   DateTime
+  durationMs     Int
+  highlightType  String
+  thumbnailUrl   String?
+  videoClipUrl   String?
+  shareToken     String?       @unique @default(cuid())
+  viewCount      Int           @default(0)
+  metadata       String          @default("{}")
+  isPublic       Boolean       @default(false)
+  createdAt      DateTime      @default(now())
+
+  match   Match             @relation(fields: [matchId], references: [id], onDelete: Cascade)
+  players HighlightPlayer[]
+
+  @@index([matchId])
+  @@index([highlightType])
+  @@map("highlights")
+}
+
+model HighlightPlayer {
+  id          String @id @default(cuid())
+  highlightId String
+  memberId    String
+
+  highlight Highlight @relation(fields: [highlightId], references: [id], onDelete: Cascade)
+  member    Member    @relation(fields: [memberId], references: [id], onDelete: Cascade)
+
+  @@unique([highlightId, memberId])
+  @@map("highlight_players")
+}
+
+model FaceRecognitionLog {
+  id          String   @id @default(cuid())
+  memberId    String?
+  matchId     String
+  timestamp   DateTime
+  frameNumber Int
+  confidence  Float
+  boundingBox String?
+  createdAt   DateTime @default(now())
+
+  member Member? @relation(fields: [memberId], references: [id])
+  match  Match   @relation(fields: [matchId], references: [id], onDelete: Cascade)
+
+  @@index([matchId])
+  @@index([memberId])
+  @@map("face_recognition_logs")
+}
+
+model Notification {
+  id        String           @id @default(cuid())
+  userId    String
+  type      String
+  title     String
+  message   String
+  data      String             @default("{}")
+  isRead    Boolean          @default(false)
+  readAt    DateTime?
+  createdAt DateTime         @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, isRead])
+  @@index([userId, createdAt])
+  @@map("notifications")
+}
+
+model Report {
+  id         String   @id @default(cuid())
+  clubId     String
+  reportType String
+  period     String
+  fileUrl    String?
+  metadata   String     @default("{}")
+  createdAt  DateTime @default(now())
+
+  club Club @relation(fields: [clubId], references: [id], onDelete: Cascade)
+
+  @@index([clubId, reportType])
+  @@map("reports")
+}
+
+model AuditLog {
+  id         String   @id @default(cuid())
+  userId     String?
+  clubId     String?
+  action     String
+  resource   String
+  resourceId String?
+  ipAddress  String?
+  userAgent  String?
+  metadata   String     @default("{}")
+  createdAt  DateTime @default(now())
+
+  @@index([userId])
+  @@index([clubId])
+  @@index([createdAt])
+  @@map("audit_logs")
+}

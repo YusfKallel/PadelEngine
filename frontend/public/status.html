@@ -1,0 +1,185 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <title>⚡ PadelEngine Status</title>
+    <meta http-equiv="refresh" content="5">
+    <meta http-equiv="Cache-Control" content="no-cache" />
+    <style>
+        * { margin: 0; padding: 0; box-sizing: border-box; }
+        body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; background: #0d0d0d; color: #f4f4f4; padding: 20px; }
+        h1 { font-size: 24px; margin-bottom: 20px; color: #0f62fe; }
+        .card { background: #1a1a1a; border: 1px solid #393939; border-radius: 8px; padding: 20px; margin-bottom: 15px; }
+        .status { display: flex; align-items: center; gap: 10px; margin-bottom: 10px; }
+        .indicator { width: 12px; height: 12px; border-radius: 50%; }
+        .green { background: #4ade80; box-shadow: 0 0 10px #4ade80; }
+        .red { background: #f87171; }
+        .yellow { background: #fbbf24; }
+        .label { font-weight: 600; }
+        .value { color: #8d8d8d; font-family: monospace; }
+        .player-list { list-style: none; }
+        .player-list li { padding: 8px; background: #262626; margin: 5px 0; border-radius: 4px; }
+        button { background: #0f62fe; color: white; border: none; padding: 12px 24px; border-radius: 4px; cursor: pointer; font-size: 14px; margin: 5px; }
+        button:hover { background: #0353e9; }
+        pre { background: #262626; padding: 15px; border-radius: 4px; overflow-x: auto; font-size: 12px; }
+        .error { color: #f87171; }
+        .success { color: #4ade80; }
+    </style>
+</head>
+<body>
+    <h1>⚡ PadelEngine Status Dashboard</h1>
+    
+    <div class="card">
+        <div class="status">
+            <div class="indicator" id="backend-status"></div>
+            <span class="label">Backend API (Port 8000)</span>
+        </div>
+        <div class="value" id="backend-info">Checking...</div>
+    </div>
+    
+    <div class="card">
+        <div class="status">
+            <div class="indicator" id="auth-status"></div>
+            <span class="label">Authentication</span>
+        </div>
+        <div class="value" id="auth-info">Testing...</div>
+    </div>
+    
+    <div class="card">
+        <div class="status">
+            <div class="indicator" id="club-status"></div>
+            <span class="label">Club Data</span>
+        </div>
+        <div class="value" id="club-info">Loading...</div>
+    </div>
+    
+    <div class="card">
+        <div class="status">
+            <div class="indicator" id="players-status"></div>
+            <span class="label">Players</span>
+        </div>
+        <div id="players-info">Loading...</div>
+        <ul class="player-list" id="player-list"></ul>
+    </div>
+    
+    <div class="card">
+        <button onclick="checkAll()">🔄 Refresh Status</button>
+        <button onclick="clearAll()">🗑️ Clear All Cache</button>
+        <button onclick="location.href='/'">🏠 Go to App</button>
+    </div>
+    
+    <div class="card">
+        <h3 style="margin-bottom: 10px;">📋 Raw API Response</h3>
+        <pre id="raw-response">Click refresh to see data...</pre>
+    </div>
+    
+    <script>
+        const API = 'http://localhost:8000/api/v1';
+        let token = null;
+        
+        async function checkAll() {
+            await checkBackend();
+            if (token) {
+                await checkClub();
+                await checkPlayers();
+            }
+        }
+        
+        async function checkBackend() {
+            try {
+                const res = await fetch(`${API}/health`);
+                const data = await res.json();
+                document.getElementById('backend-status').className = 'indicator green';
+                document.getElementById('backend-info').innerHTML = `
+                    <div>Status: <span class="success">${data.status}</span></div>
+                    <div>Version: ${data.version} | Env: ${data.environment}</div>
+                `;
+            } catch (e) {
+                document.getElementById('backend-status').className = 'indicator red';
+                document.getElementById('backend-info').innerHTML = `<span class="error">❌ ${e.message}</span>`;
+            }
+        }
+        
+        async function checkAuth() {
+            try {
+                const res = await fetch(`${API}/auth/login`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ email: 'demo@padelengine.com', password: 'demo123' })
+                });
+                if (res.ok) {
+                    const data = await res.json();
+                    token = data.access_token;
+                    document.getElementById('auth-status').className = 'indicator green';
+                    document.getElementById('auth-info').innerHTML = `<span class="success">✅ Logged in as demo@padelengine.com</span>`;
+                } else {
+                    throw new Error('Login failed');
+                }
+            } catch (e) {
+                document.getElementById('auth-status').className = 'indicator red';
+                document.getElementById('auth-info').innerHTML = `<span class="error">❌ ${e.message}</span>`;
+            }
+        }
+        
+        async function checkClub() {
+            try {
+                const res = await fetch(`${API}/clubs`, {
+                    headers: { 'Authorization': `Bearer ${token}` }
+                });
+                const data = await res.json();
+                document.getElementById('club-status').className = 'indicator green';
+                if (data && data.length > 0) {
+                    const club = data[0];
+                    document.getElementById('club-info').innerHTML = `
+                        <div><strong>${club.name}</strong></div>
+                        <div>ID: ${club.id}</div>
+                        <div>Location: ${club.location}</div>
+                    `;
+                    document.getElementById('raw-response').textContent = JSON.stringify(club, null, 2);
+                } else {
+                    document.getElementById('club-info').innerHTML = '<span class="error">No clubs found</span>';
+                }
+            } catch (e) {
+                document.getElementById('club-status').className = 'indicator red';
+                document.getElementById('club-info').innerHTML = `<span class="error">❌ ${e.message}</span>`;
+            }
+        }
+        
+        async function checkPlayers() {
+            try {
+                const res = await fetch(`${API}/members`, {
+                    headers: { 'Authorization': `Bearer ${token}` }
+                });
+                const data = await res.json();
+                const players = data.data || [];
+                document.getElementById('players-status').className = players.length > 0 ? 'indicator green' : 'indicator yellow';
+                
+                if (players.length > 0) {
+                    document.getElementById('players-info').innerHTML = `<span class="success">✅ Found ${players.length} players</span>`;
+                    const list = document.getElementById('player-list');
+                    list.innerHTML = players.map(p => `
+                        <li>
+                            <strong>${p.name}</strong> - Skill: ${p.skillLevel} - ${p.email}
+                        </li>
+                    `).join('');
+                } else {
+                    document.getElementById('players-info').innerHTML = '<span class="error">⚠️ No players in database</span>';
+                    document.getElementById('player-list').innerHTML = '';
+                }
+            } catch (e) {
+                document.getElementById('players-status').className = 'indicator red';
+                document.getElementById('players-info').innerHTML = `<span class="error">❌ ${e.message}</span>`;
+            }
+        }
+        
+        function clearAll() {
+            localStorage.clear();
+            sessionStorage.clear();
+            alert('Cache cleared! The app will reload.');
+            location.reload(true);
+        }
+        
+        // Auto-run on load
+        checkAll().then(() => checkAuth());
+    </script>
+</body>
+</html>

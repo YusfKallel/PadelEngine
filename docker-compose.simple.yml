@@ -1,0 +1,49 @@
+version: '3.9'
+
+# ─── PadelEngine — Simple Docker Compose ───────────────────────────────────────
+# Runs the full app with SQLite (no external databases needed).
+# Usage: docker compose -f docker-compose.simple.yml up
+#
+# For production with PostgreSQL + Redis:
+# Usage: docker compose up
+
+services:
+  app:
+    build: .
+    ports:
+      - "8001:8001"
+    environment:
+      APP_ENV: production
+      APP_DEBUG: "false"
+      APP_SECRET_KEY: ${APP_SECRET_KEY:-change-me-in-production}
+      JWT_SECRET_KEY: ${JWT_SECRET_KEY:-change-me-jwt-in-production}
+      JWT_ACCESS_TOKEN_EXPIRE_MINUTES: 60
+      DATABASE_URL: sqlite+aiosqlite:///./data/padelengine.db
+      REDIS_URL: redis://redis:6379/0
+      LOCAL_STORAGE_DIR: /app/data/media
+      STORAGE_BASE_URL: http://localhost:8001/media
+      CORS_ORIGINS: "http://localhost:5173,http://localhost:3000"
+      USE_MPS: "false"
+      USE_GPU: "false"
+      ENABLE_FACE_RECOGNITION: "false"
+      ENABLE_POSE_ESTIMATION: "true"
+      ENABLE_LIVE_TRACKING: "true"
+    volumes:
+      - padelengine_data:/app/data
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8001/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+
+  redis:
+    image: redis:7-alpine
+    command: redis-server --maxmemory 256mb --maxmemory-policy allkeys-lru
+    restart: unless-stopped
+    volumes:
+      - redis_data:/data
+
+volumes:
+  padelengine_data:
+  redis_data:

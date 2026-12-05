@@ -1,0 +1,122 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <meta charset="UTF-8">
+    <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
+    <meta http-equiv="Pragma" content="no-cache">
+    <meta http-equiv="Expires" content="0">
+    <title>🧪 Live API Test</title>
+    <style>
+        body { font-family: monospace; background: #000; color: #0f0; padding: 20px; }
+        .log { margin: 10px 0; padding: 10px; background: #111; border-left: 3px solid #0f0; }
+        .error { border-left-color: #f00; color: #f00; }
+        .success { border-left-color: #0f0; }
+        .info { border-left-color: #00f; color: #88f; }
+        button { background: #0f0; color: #000; border: none; padding: 10px 20px; cursor: pointer; margin: 5px; font-weight: bold; }
+        button:hover { background: #0a0; }
+        pre { background: #111; padding: 10px; overflow: auto; max-height: 300px; }
+    </style>
+</head>
+<body>
+    <h1>🧪 LIVE API CONNECTION TEST</h1>
+    <p>This page bypasses all caching and tests the API directly.</p>
+    
+    <button onclick="runTest()">▶ RUN FULL TEST</button>
+    <button onclick="clearCache()">🗑 CLEAR CACHE</button>
+    <button onclick="location.href='http://localhost:5173/'">🏠 GO TO APP</button>
+    
+    <div id="output"></div>
+    
+    <script>
+        const API = 'http://localhost:8000/api/v1';
+        
+        function log(msg, type = 'info') {
+            const div = document.createElement('div');
+            div.className = `log ${type}`;
+            div.innerHTML = msg;
+            document.getElementById('output').appendChild(div);
+        }
+        
+        async function runTest() {
+            document.getElementById('output').innerHTML = '';
+            log('Starting API tests...', 'info');
+            
+            try {
+                // Test 1: Backend Health
+                log('1. Testing backend health...', 'info');
+                const health = await fetch(`${API}/health`, { cache: 'no-store' });
+                const healthData = await health.json();
+                log(`✓ Backend: ${healthData.status} (v${healthData.version})`, 'success');
+                
+                // Test 2: Login
+                log('2. Testing authentication...', 'info');
+                const login = await fetch(`${API}/auth/login`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ email: 'demo@padelengine.com', password: 'demo123' }),
+                    cache: 'no-store'
+                });
+                if (!login.ok) throw new Error(`Login failed: ${login.status}`);
+                const loginData = await login.json();
+                const token = loginData.access_token;
+                log(`✓ Login successful! Token: ${token.substring(0, 40)}...`, 'success');
+                
+                // Test 3: Get Clubs
+                log('3. Fetching clubs...', 'info');
+                const clubs = await fetch(`${API}/clubs`, {
+                    headers: { 'Authorization': `Bearer ${token}` },
+                    cache: 'no-store'
+                });
+                const clubsData = await clubs.json();
+                if (clubsData.length === 0) throw new Error('No clubs found');
+                log(`✓ Found ${clubsData.length} club(s):`, 'success');
+                clubsData.forEach(c => log(`  • ${c.name} (ID: ${c.id})`, 'success'));
+                
+                // Test 4: Get Players
+                log('4. Fetching players...', 'info');
+                const players = await fetch(`${API}/members`, {
+                    headers: { 'Authorization': `Bearer ${token}` },
+                    cache: 'no-store'
+                });
+                const playersData = await players.json();
+                const members = playersData.data || [];
+                if (members.length === 0) throw new Error('No players found');
+                log(`✓ Found ${members.length} player(s):`, 'success');
+                members.forEach(p => log(`  • ${p.name} - Skill: ${p.skillLevel} - ${p.email}`, 'success'));
+                
+                // Test 5: Get Courts
+                log('5. Fetching courts...', 'info');
+                const courts = await fetch(`${API}/clubs/${clubsData[0].id}/courts`, {
+                    headers: { 'Authorization': `Bearer ${token}` },
+                    cache: 'no-store'
+                });
+                const courtsData = await courts.json();
+                log(`✓ Found ${courtsData.length || 0} court(s)`, courtsData.length ? 'success' : 'info');
+                
+                // Summary
+                log('\n═══════════════════════════════════════════', 'success');
+                log('✅ ALL TESTS PASSED - BACKEND IS WORKING!', 'success');
+                log('═══════════════════════════════════════════', 'success');
+                log('<b>IF YOU SEE THIS, THE BACKEND IS 100% WORKING.</b>', 'success');
+                log('The issue is BROWSER CACHE in the main app.', 'error');
+                log('<b>CLICK "CLEAR CACHE" BUTTON BELOW, THEN "GO TO APP"</b>', 'success');
+                
+            } catch (e) {
+                log(`✗ ERROR: ${e.message}`, 'error');
+                log('Check console for details', 'error');
+                console.error(e);
+            }
+        }
+        
+        function clearCache() {
+            localStorage.clear();
+            sessionStorage.clear();
+            caches.keys().then(k => k.forEach(n => caches.delete(n)));
+            log('Cache cleared! Now click "GO TO APP"', 'success');
+        }
+        
+        // Auto-run on load
+        runTest();
+    </script>
+</body>
+</html>

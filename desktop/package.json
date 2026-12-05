@@ -1,0 +1,67 @@
+{
+  "name": "padelengine-desktop",
+  "productName": "PadelEngine",
+  "version": "1.0.0",
+  "description": "PadelEngine — AI-Powered Padel Match Analytics",
+  "main": "main.js",
+  "author": "PadelEngine",
+  "license": "MIT",
+  "scripts": {
+    "start": "electron .",
+    "pack": "electron-builder --dir",
+    "dist": "electron-builder --win",
+    "dist:store": "electron-builder --win appx"
+  },
+  "devDependencies": {
+    "electron": "^33.2.0",
+    "electron-builder": "^25.1.8"
+  },
+  "build": {
+    "appId": "com.padelengine.desktop",
+    "productName": "PadelEngine",
+    "directories": {
+      "buildResources": "build",
+      "output": "dist"
+    },
+    "files": [
+      "main.js",
+      "preload.js",
+      "assets/**/*",
+      "package.json",
+      {
+        "from": "../frontend/dist",
+        "to": "renderer",
+        "filter": ["**/*"]
+      }
+    ],
+    "win": {
+      "icon": "build/icon.png",
+      "target": [
+        {
+          "target": "appx",
+          "arch": ["x64"]
+        },
+        {
+          "target": "nsis",
+          "arch": ["x64"]
+        }
+      ]
+    },
+    "appx": {
+      "identityName": "PadelEngine.Desktop",
+      "publisherDisplayName": "PadelEngine",
+      "applicationId": "PadelEngineApp",
+      "displayName": "PadelEngine",
+      "backgroundColor": "#0d0d0d"
+    },
+    "nsis": {
+      "oneClick": true,
+      "perMachine": false,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "PadelEngine",
+      "installerIcon": "build/icon.png",
+      "uninstallerIcon": "build/icon.png"
+    }
+  }
+}

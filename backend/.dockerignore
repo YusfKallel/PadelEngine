@@ -1,0 +1,12 @@
+venv/
+venv2/
+.venv/
+.venv-win/
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+data/media/
+prisma/dev.db
+prisma/prisma/
+.DS_Store

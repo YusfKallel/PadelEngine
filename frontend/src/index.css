@@ -1,0 +1,51 @@
+@import "tailwindcss";
+@source not "../desktop/runtime";
+@source not "../release";
+
+@theme {
+  --color-brand-400: #4589ff;
+  --color-brand-500: #0f62fe;
+  --color-brand-600: #0043ce;
+  --color-background: #161616;
+  /* IBM Gray 100 */
+  --color-surface: #262626;
+  /* IBM Gray 90 */
+  --color-surface-hover: #393939;
+  /* IBM Gray 80 */
+  --color-border: #525252;
+  /* IBM Gray 70 */
+}
+
+body {
+  background-color: var(--color-background);
+  color: #f4f4f4;
+  min-height: 100vh;
+  margin: 0;
+  font-family: 'IBM Plex Sans', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+
+.ibm-panel {
+  background: var(--color-surface);
+  border: 1px solid var(--color-border);
+  border-radius: 0px;
+  /* IBM is very sharp/structured */
+}
+
+/* Custom scrollbar for a cleaner look */
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+::-webkit-scrollbar-track {
+  background: var(--color-background);
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--color-border);
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: var(--color-surface-hover);
+}

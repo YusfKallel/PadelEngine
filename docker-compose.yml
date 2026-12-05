@@ -1,0 +1,328 @@
+version: "3.9"
+
+services:
+  # ─── PostgreSQL + TimescaleDB ───────────────────────────────────────────────
+  postgres:
+    image: timescale/timescaledb:latest-pg15
+    container_name: padelengine_postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-padelengine}
+      POSTGRES_USER: ${POSTGRES_USER:-padelengine}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-padelengine_secret}
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./backend/prisma/sql:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: [ "CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-padelengine}" ]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    networks:
+      - padelnet
+    deploy:
+      resources:
+        limits:
+          memory: 2G
+
+  # ─── Redis ─────────────────────────────────────────────────────────────────
+  redis:
+    image: redis:7-alpine
+    container_name: padelengine_redis
+    restart: unless-stopped
+    command: >
+      redis-server --maxmemory 2gb --maxmemory-policy allkeys-lru --requirepass ${REDIS_PASSWORD:-redis_secret} --appendonly yes --maxmemory-samples 10
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: [ "CMD", "redis-cli", "-a", "${REDIS_PASSWORD:-redis_secret}", "ping" ]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    networks:
+      - padelnet
+    deploy:
+      resources:
+        limits:
+          memory: 2G
+
+  # ─── RabbitMQ (Celery Broker) ──────────────────────────────────────────────
+  rabbitmq:
+    image: rabbitmq:3-management-alpine
+    container_name: padelengine_rabbitmq
+    restart: unless-stopped
+    environment:
+      RABBITMQ_DEFAULT_USER: ${RABBITMQ_USER:-guest}
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASSWORD:-guest}
+    ports:
+      - "5672:5672" # AMQP
+      - "15672:15672" # Management UI
+    volumes:
+      - rabbitmq_data:/var/lib/rabbitmq
+    healthcheck:
+      test: [ "CMD", "rabbitmq-diagnostics", "-q", "ping" ]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - padelnet
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+
+  # ─── MinIO (S3-compatible Object Storage) ───────────────────────────────────
+  minio:
+    image: minio/minio:latest
+    container_name: padelengine_minio
+    restart: unless-stopped
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-minioadmin}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-minioadmin_secret}
+    command: server /data --console-address ":9001"
+    ports:
+      - "9000:9000" # API
+      - "9001:9001" # Console
+    volumes:
+      - minio_data:/data
+    healthcheck:
+      test: [ "CMD", "curl", "-f", "http://localhost:9000/minio/health/live" ]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - padelnet
+    deploy:
+      resources:
+        limits:
+          memory: 1G
+
+  # ─── API Server ─────────────────────────────────────────────────────────────
+  api:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+      target: production
+    container_name: padelengine_api
+    restart: unless-stopped
+    environment:
+      APP_ENV: ${APP_ENV:-production}
+      APP_DEBUG: "false"
+      APP_SECRET_KEY: ${APP_SECRET_KEY}
+      DATABASE_URL: ${DATABASE_URL}
+      REDIS_URL: ${REDIS_URL}
+      JWT_SECRET_KEY: ${JWT_SECRET_KEY}
+      LOCAL_STORAGE_DIR: /app/data/storage
+      STORAGE_BASE_URL: ${STORAGE_BASE_URL}
+      CELERY_BROKER_URL: ${CELERY_BROKER_URL:-amqp://guest:guest@rabbitmq:5672//}
+      CELERY_RESULT_BACKEND: ${CELERY_RESULT_BACKEND:-redis://:redis_secret@redis:6379/1}
+      USE_GPU: ${USE_GPU:-false}
+      CV_MODEL_DIR: /app/weights
+      TRACKNET_WEIGHTS: /app/weights/ball_detection/TrackNet_best.pt
+      INPAINTNET_WEIGHTS: /app/weights/ball_detection/InpaintNet_best.pt
+      YOLO_PERSON_WEIGHTS: /app/weights/players_detection/yolov8m.pt
+      COURT_KP_WEIGHTS: /app/weights/court_keypoints_detection/best.pt
+      PLAYER_KP_WEIGHTS: /app/weights/players_keypoints_detection/best.pt
+      OLLAMA_BASE_URL: ${OLLAMA_BASE_URL:-http://host.docker.internal:11434}
+      OLLAMA_MODEL: ${OLLAMA_MODEL:-llama3.2}
+      SENTRY_DSN: ${SENTRY_DSN:-}
+      SENTRY_ENVIRONMENT: ${SENTRY_ENVIRONMENT:-production}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    ports:
+      - "8000:8000"
+    volumes:
+      - storage_data:/app/data/storage
+      - ./weights:/app/weights:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+    healthcheck:
+      test: [ "CMD", "curl", "-f", "http://localhost:8000/health" ]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - padelnet
+    deploy:
+      resources:
+        limits:
+          memory: 2G
+        reservations:
+          memory: 1G
+
+  # ─── CV Worker (GPU-enabled) ────────────────────────────────────────────────
+  worker-cv:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile.worker
+    container_name: padelengine_worker_cv
+    restart: unless-stopped
+    environment:
+      APP_ENV: ${APP_ENV:-production}
+      DATABASE_URL: ${DATABASE_URL}
+      REDIS_URL: ${REDIS_URL}
+      CELERY_BROKER_URL: ${CELERY_BROKER_URL}
+      CELERY_RESULT_BACKEND: ${CELERY_RESULT_BACKEND}
+      LOCAL_STORAGE_DIR: /app/data/storage
+      CV_MODEL_DIR: /app/data/models
+      USE_GPU: ${USE_GPU:-false}
+    volumes:
+      - storage_data:/app/data/storage
+      - model_data:/app/data/models
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+    networks:
+      - padelnet
+    deploy:
+      resources:
+        limits:
+          memory: 4G
+        reservations:
+          memory: 2G
+    # Uncomment for GPU support:
+    # deploy:
+    #   resources:
+    #     reservations:
+    #       devices:
+    #         - driver: nvidia
+    #           count: 1
+    #           capabilities: [gpu]
+
+    # ─── IO Worker ──────────────────────────────────────────────────────────────
+  worker-io:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile.worker
+    container_name: padelengine_worker_io
+    restart: unless-stopped
+    environment:
+      APP_ENV: ${APP_ENV:-production}
+      DATABASE_URL: ${DATABASE_URL}
+      REDIS_URL: ${REDIS_URL}
+      CELERY_BROKER_URL: ${CELERY_BROKER_URL}
+      CELERY_RESULT_BACKEND: ${CELERY_RESULT_BACKEND}
+      LOCAL_STORAGE_DIR: /app/data/storage
+    command: >
+      celery -A app.workers.celery_app:celery_app worker --loglevel=info --queues=io_tasks --concurrency=4
+    volumes:
+      - storage_data:/app/data/storage
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+    networks:
+      - padelnet
+    deploy:
+      resources:
+        limits:
+          memory: 2G
+
+  # ─── Celery Flower (Monitoring) ────────────────────────────────────────────
+  flower:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile.worker
+    container_name: padelengine_flower
+    restart: unless-stopped
+    environment:
+      CELERY_BROKER_URL: ${CELERY_BROKER_URL}
+      CELERY_RESULT_BACKEND: ${CELERY_RESULT_BACKEND}
+    command: >
+      celery -A app.workers.celery_app:celery_app flower --port=5555 --basic_auth=${FLOWER_USER:-admin}:${FLOWER_PASSWORD:-flower_secret}
+    ports:
+      - "5555:5555"
+    depends_on:
+      - rabbitmq
+      - redis
+    networks:
+      - padelnet
+
+  # ─── Nginx (Reverse Proxy) ─────────────────────────────────────────────────
+  nginx:
+    image: nginx:alpine
+    container_name: padelengine_nginx
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+      - ./nginx/ssl:/etc/nginx/ssl:ro
+      - storage_data:/app/data/storage:ro
+    depends_on:
+      - api
+    networks:
+      - padelnet
+    deploy:
+      resources:
+        limits:
+          memory: 256M
+
+  # ─── Prometheus (Monitoring) ───────────────────────────────────────────────
+  prometheus:
+    image: prom/prometheus:latest
+    container_name: padelengine_prometheus
+    restart: unless-stopped
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus_data:/prometheus
+    command:
+      - '--config.file=/etc/prometheus/prometheus.yml'
+      - '--storage.tsdb.path=/prometheus'
+      - '--web.console.libraries=/etc/prometheus/console_libraries'
+      - '--web.console.templates=/etc/prometheus/consoles'
+    networks:
+      - padelnet
+
+  # ─── Grafana (Dashboards) ──────────────────────────────────────────────────
+  grafana:
+    image: grafana/grafana:latest
+    container_name: padelengine_grafana
+    restart: unless-stopped
+    ports:
+      - "3000:3000"
+    environment:
+      GF_SECURITY_ADMIN_USER: ${GRAFANA_USER:-admin}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_PASSWORD:-grafana_secret}
+    volumes:
+      - grafana_data:/var/lib/grafana
+      - ./monitoring/grafana/dashboards:/etc/grafana/provisioning/dashboards:ro
+      - ./monitoring/grafana/datasources:/etc/grafana/provisioning/datasources:ro
+    depends_on:
+      - prometheus
+    networks:
+      - padelnet
+
+volumes:
+  postgres_data:
+  redis_data:
+  rabbitmq_data:
+  minio_data:
+  storage_data:
+  model_data:
+  prometheus_data:
+  grafana_data:
+
+
+networks:
+  padelnet:
+    driver: bridge
