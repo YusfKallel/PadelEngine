@@ -1,0 +1,53 @@
+# secrets and local settings
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+backend/users.json
+
+# databases, uploads and logs
+*.db
+/data/
+/backend/data/
+/logs/
+*.log
+
+# AI model files: too large for GitHub (TrackNet_best.pt is 136 MB)
+*.pt
+*.onnx
+*.npz
+/weights/
+
+# videos, installed libraries and built apps
+*.mp4
+node_modules/
+__pycache__/
+.pytest_cache/
+.venv/
+venv/
+venv2/
+/backend/prisma_client/
+/frontend/dist/
+/frontend/release/
+/frontend/desktop/runtime/
+/desktop/dist/
+/resources/
+/locales/
+/*.exe
+/*.dll
+/*.pak
+/*.bin
+/*.dat
+/*.zip
+
+# copies kept on the PC
+/_backup_before_ai_fix/
+/_update_tmp/
+/Claude outputs/
+/.tmp-nm/
+/tmp_ref/
+/totnet_ref/
+/references/
+/q-dev-chat-*.md
+.DS_Store
