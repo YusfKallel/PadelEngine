@@ -3,19 +3,15 @@ import { Plus, Minus, RotateCcw, Trophy } from 'lucide-react';
 
 interface SetScore { t1: number; t2: number }
 
-export interface AutoScoreState {
-  sets: SetScore[];
-  currentSet: SetScore;
-  p1: string;
-  p2: string;
-  matchOver?: boolean;
-  winnerTeam?: number | null;
-}
+/** A point the video analysis thinks was won. It can be wrong: walls, net cords
+ *  and hidden bounces are hard to judge from one camera. */
+export interface PointHint { id: string; team: 1 | 2; reason?: string; time?: number }
 
 interface Props {
   team1Name?: string;
   team2Name?: string;
-  externalScore?: AutoScoreState | null;
+  hints?: PointHint[];
+  onHintDone?: (id: string) => void;
   onScoreChange?: (score: { sets: SetScore[]; currentGame: [string, string] }) => void;
 }
 
@@ -31,25 +27,13 @@ function nextPoint(current: string, opp: string): { next: string; winGame: boole
   return { next: POINT_SEQUENCE[idx + 1], winGame: false, nextOpp: opp };
 }
 
-export default function ScoreManager({ team1Name = 'Team 1', team2Name = 'Team 2', externalScore, onScoreChange }: Props) {
+export default function ScoreManager({ team1Name = 'Team 1', team2Name = 'Team 2', hints = [], onHintDone, onScoreChange }: Props) {
   const [sets, setSets] = useState<SetScore[]>([]);
   const [currentSet, setCurrentSet] = useState<SetScore>({ t1: 0, t2: 0 });
   const [p1, setP1] = useState('0');   // game points T1
   const [p2, setP2] = useState('0');   // game points T2
   const [matchOver, setMatchOver] = useState(false);
   const [winner, setWinner] = useState('');
-
-  useEffect(() => {
-    if (!externalScore) return;
-    setSets(externalScore.sets || []);
-    setCurrentSet(externalScore.currentSet || { t1: 0, t2: 0 });
-    setP1(externalScore.p1 || '0');
-    setP2(externalScore.p2 || '0');
-    if (externalScore.matchOver) {
-      setMatchOver(true);
-      setWinner(externalScore.winnerTeam === 1 ? team1Name : externalScore.winnerTeam === 2 ? team2Name : '');
-    }
-  }, [externalScore, team1Name, team2Name]);
 
   const setsWonT1 = sets.filter(s => s.t1 > s.t2).length;
   const setsWonT2 = sets.filter(s => s.t2 > s.t1).length;
@@ -84,6 +68,12 @@ export default function ScoreManager({ team1Name = 'Team 1', team2Name = 'Team 2
 
   const addPoint = useCallback((team: 1 | 2) => {
     if (matchOver) return;
+    if (currentSet.t1 === 6 && currentSet.t2 === 6) {            // tie-break: 1, 2, 3 … to 7
+      const a = Number(p1) + (team === 1 ? 1 : 0), b = Number(p2) + (team === 2 ? 1 : 0);
+      if (Math.max(a, b) >= 7 && Math.abs(a - b) >= 2) awardGame(team);
+      else { setP1(String(a)); setP2(String(b)); }
+      return;
+    }
     if (team === 1) {
       const { next, winGame, nextOpp } = nextPoint(p1, p2);
       if (winGame) { awardGame(1); }
@@ -93,7 +83,21 @@ export default function ScoreManager({ team1Name = 'Team 1', team2Name = 'Team 2
       if (winGame) { awardGame(2); }
       else { setP2(next); setP1(nextOpp); }
     }
-  }, [p1, p2, matchOver, awardGame]);
+  }, [p1, p2, currentSet, matchOver, awardGame]);
+
+  // ── points suggested by the analysis ──
+  const [auto, setAuto] = useState(false);
+  const hint = hints[0];
+  useEffect(() => {
+    if (auto && hint) { addPoint(hint.team); onHintDone?.(hint.id); }
+  }, [auto, hint, addPoint, onHintDone]);
+  useEffect(() => {
+    onScoreChange?.({
+      sets: matchOver || (!currentSet.t1 && !currentSet.t2) ? sets : [...sets, currentSet],
+      currentGame: [p1, p2],
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [sets, currentSet, p1, p2, matchOver]);
 
   const resetMatch = () => {
     setSets([]); setCurrentSet({ t1: 0, t2: 0 });
@@ -106,7 +110,10 @@ export default function ScoreManager({ team1Name = 'Team 1', team2Name = 'Team 2
       <div className="flex items-center justify-between px-4 py-2.5 border-b border-[#393939]">
         <h3 className="text-xs font-semibold text-[#c6c6c6] tracking-widest uppercase flex items-center gap-2">
           <Trophy className="w-3.5 h-3.5 text-amber-400" /> Live Score
-          <span className="text-[9px] bg-[#0f62fe]/20 text-[#4589ff] px-1.5 py-0.5 border border-[#0f62fe]/40">AI AUTO</span>
+          <label className="flex items-center gap-1 text-[9px] text-[#8d8d8d] normal-case tracking-normal cursor-pointer"
+            title="Count the points suggested by the analysis without asking">
+            <input type="checkbox" checked={auto} onChange={e => setAuto(e.target.checked)} /> auto
+          </label>
         </h3>
         <button onClick={resetMatch} className="text-[#525252] hover:text-[#c6c6c6] transition-colors">
           <RotateCcw className="w-3.5 h-3.5" />
@@ -117,6 +124,19 @@ export default function ScoreManager({ team1Name = 'Team 1', team2Name = 'Team 2
       {matchOver && (
         <div className="p-4 bg-emerald-900/40 border-b border-emerald-500/30 text-center">
           <p className="text-emerald-400 font-bold text-sm tracking-wider">🏆 {winner} Wins!</p>
+        </div>
+      )}
+
+      {hint && !auto && !matchOver && (
+        <div className="px-3 py-2 bg-[#0f62fe]/10 border-b border-[#0f62fe]/30 flex items-center gap-2 text-[11px] text-white">
+          <span className="flex-1">
+            Point {hint.team === 1 ? team1Name : team2Name}?
+            {hint.time != null && <span className="text-[#8d8d8d]"> {Math.floor(hint.time / 60)}:{String(Math.floor(hint.time % 60)).padStart(2, '0')}</span>}
+            {hints.length > 1 && <span className="text-[#8d8d8d]"> +{hints.length - 1}</span>}
+          </span>
+          <button onClick={() => { addPoint(hint.team); onHintDone?.(hint.id); }} className="px-2 py-0.5 bg-emerald-600 font-bold">Yes</button>
+          <button onClick={() => { addPoint(hint.team === 1 ? 2 : 1); onHintDone?.(hint.id); }} className="px-2 py-0.5 bg-[#393939]">Other team</button>
+          <button onClick={() => onHintDone?.(hint.id)} className="px-2 py-0.5 text-[#8d8d8d]">Skip</button>
         </div>
       )}
 

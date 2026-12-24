@@ -22,7 +22,7 @@ import {
 } from "lucide-react";
 import CourtCalibration, { CalibrationStrip } from "./CourtCalibration";
 import type { CalibrationPoint } from "./CourtCalibration";
-import ScoreManager, { type AutoScoreState } from "./ScoreManager";
+import ScoreManager, { type PointHint } from "./ScoreManager";
 import PlayerPositioningStep from "./PlayerPositioningStep";
 import type { PositionMap } from "./PlayerPositioningStep";
 import PlayerHeatmap from "./PlayerHeatmap";
@@ -91,19 +91,20 @@ interface Props {
 
 interface PlayerCardData {
   id: string; name: string; team: number;
-  distance: number; shots: number; speed: number;
+  distance: number; shots: number; speed: number; topSpeed: number;
   positionHistory: [number, number][];
 }
 
 interface FramePayload {
   frame_number: number;
   timestamp: number;
+  video_time?: number;                // seconds from the start of the video
   ball: { x: number; y: number; speed: number; visible: boolean } | null;
   players: Array<{
     id: number;
     bbox: [number, number, number, number];
-    pos_3d?: [number, number];      // image-space % [0-100, 0-100] — used for heatmap
-    world_pos?: [number, number];   // court metres [0-10, 0-20] — used for distance
+    pos_3d?: [number, number] | null;     // place on the court, % of width/length — heatmap
+    world_pos?: [number, number] | null;  // court metres [0-10, 0-20] — used for distance
     tracking_id?: string | number;
     confidence?: number;
     team?: number;
@@ -144,8 +145,7 @@ interface CVMessage {
 // issues:
 //   1. "only one player has a box" — when YOLO drops a detection for 1 frame,
 //      that slot used to vanish; now we keep the last position (faded).
-//   2. "labels jump between players" — we use the trackingMap (tid→slot) so
-//      names are stable even when ByteTrack reassigns IDs after occlusions.
+//   2. "labels jump between players" — the backend sends fixed player slots.
 //   3. "boxes teleport every 125ms" — CV runs at 5–8 fps but the canvas
 //      renders at 60 fps. We now lerp from the previous detection to the
 //      current one over INTERP_MS so motion looks continuous.
@@ -175,7 +175,7 @@ interface BallSnapshot {
 // How long (ms) to spend animating from prevBbox → bbox. Slightly longer than
 // the inter-detection interval at target_fps=8 (~125ms) so interpolation
 // doesn't finish too early and freeze visibly before the next update.
-const INTERP_MS = 180;
+const INTERP_MS = 130;
 
 // Ease-out cubic — fast at start, settles into place. Feels snappier than
 // linear and hides the detection cadence better than ease-in-out.
@@ -187,10 +187,10 @@ function renderTrackers(
   canvas: HTMLCanvasElement,
   payload: FramePayload | null,
   playerNames: (string | undefined)[],
-  trackingMap: Record<number, { slot: number, lastSeen: number }>,
   slotCache: Record<number, SlotSnapshot>,
   ballCache: { current: BallSnapshot | null },
   payloadIsNew: boolean,
+  interpMs: number,
 ) {
   const ctx = canvas.getContext("2d");
   if (!ctx) return;
@@ -234,7 +234,7 @@ function renderTrackers(
     const ballAge = now - ball.lastSeenAt;
     const BALL_TTL = 900; // ms — slightly longer window to let Kalman drive the dot
     if (ballAge < BALL_TTL) {
-      const t = Math.min(1, (now - ball.updatedAt) / INTERP_MS);
+      const t = Math.min(1, (now - ball.updatedAt) / interpMs);
       const k = easeOut(t);
       const bx = (lerp(ball.prevX, ball.x, k) / 100) * W;
       const by = (lerp(ball.prevY, ball.y, k) / 100) * H;
@@ -274,15 +274,15 @@ function renderTrackers(
       const rawTid = typeof p.tracking_id === "number"
         ? p.tracking_id
         : parseInt(String(p.tracking_id ?? ""), 10);
-      const mapped = Number.isFinite(rawTid) ? trackingMap[rawTid]?.slot : undefined;
-      const slot = mapped ?? (Number.isFinite(rawTid) ? Math.max(0, rawTid - 1) % 4 : -1);
+      // tracking_id IS the player's fixed slot (0/1 = team 1, 2/3 = team 2)
+      const slot = Number.isFinite(rawTid) ? rawTid : -1;
       if (slot < 0 || slot > 3) continue;
       const team: 1 | 2 = slot < 2 ? 1 : 2;
       const newBbox: [number, number, number, number] = [p.bbox[0], p.bbox[1], p.bbox[2], p.bbox[3]];
       const existing = slotCache[slot];
       slotCache[slot] = {
         // Where the box was visually (partially animated position). Using the
-        // target as the new prev is close enough because INTERP_MS < inter-
+        // target as the new prev is close enough because interpMs < inter-
         // detection interval most of the time; if inference was running late
         // this slightly understates prev but still looks smooth.
         prevBbox  : existing?.bbox ?? newBbox,
@@ -306,11 +306,11 @@ function renderTrackers(
     if (ageMs > CACHE_TTL_MS) continue;
 
     // Is this slot "live" right now? Heuristic: appeared in the last
-    // INTERP_MS*1.5 ms (covers tiny SSE jitter around the detection cadence).
-    const isLive = ageMs < INTERP_MS * 1.5;
+    // interpMs*1.5 ms (covers tiny SSE jitter around the detection cadence).
+    const isLive = ageMs < interpMs * 1.5;
 
-    // Interpolate — t=0 at the moment of update, t=1 after INTERP_MS.
-    const t = Math.min(1, (now - snap.updatedAt) / INTERP_MS);
+    // Interpolate — t=0 at the moment of update, t=1 after interpMs.
+    const t = Math.min(1, (now - snap.updatedAt) / interpMs);
     const k = easeOut(t);
     const ix1 = lerp(snap.prevBbox[0], snap.bbox[0], k);
     const iy1 = lerp(snap.prevBbox[1], snap.bbox[1], k);
@@ -388,8 +388,18 @@ export default function LiveDashboard({ filename, youtubeUrl, rtmpUrl, players, 
   // and the Retry button must not re-subscribe to a dead publisher.
   const hasCompletedRef = useRef<boolean>(false);
   
-  // Maps CV tracking_id -> internal player index (0..3)
-  const trackingMapRef = useRef<Record<number, { slot: number, lastSeen: number }>>({});
+  // Member shown in each slot [near left, near right, far left, far right],
+  // as chosen on the positioning screen
+  const [slotIds, setSlotIds] = useState<(string | undefined)[]>([players?.p1, players?.p2, players?.p3, players?.p4]);
+  const slotIdsRef = useRef(slotIds);
+  useEffect(() => { slotIdsRef.current = slotIds; }, [slotIds]);
+  // Newest analysed frame number; playback waits for it when it catches up
+  const analysedRef = useRef<number>(-1);
+  const waitingRef = useRef(false);
+  const [waiting, setWaiting] = useState(false);
+  const [progressPct, setProgressPct] = useState<number | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+  const pipelineActiveRef = useRef(false);
   // FIX-H13: per-slot last-known bbox cache so missing detections don't cause
   // a player's box to disappear for a frame. Renderer reads + updates this.
   const slotCacheRef = useRef<Record<number, SlotSnapshot>>({});
@@ -398,7 +408,7 @@ export default function LiveDashboard({ filename, youtubeUrl, rtmpUrl, players, 
   // expects for mutable ball state that survives across RAF ticks.
   const ballCacheRef = useRef<BallSnapshot | null>(null);
 
-  const [autoScore, setAutoScore] = useState<AutoScoreState | null>(null);
+  const [pointHints, setPointHints] = useState<PointHint[]>([]);
   const frameStore = useRef<Map<number, FramePayload>>(new Map());
   const videoFPS = useRef<number>(8);   // matches CV pipeline default — updated by SSE metadata
   const videoW = useRef<number>(1280);
@@ -419,6 +429,7 @@ export default function LiveDashboard({ filename, youtubeUrl, rtmpUrl, players, 
   const [calibPts, setCalibPts] = useState<CalibrationPoint[]>([]);
   const [calibrationFrame, setCalibrationFrame] = useState<string | undefined>();
   const [frameLoading, setFrameLoading] = useState(false);
+  const [frameRatio, setFrameRatio] = useState(16 / 9);
   // FIX-2: expose frame fetch errors + retry source
   const [frameError, setFrameError] = useState<string | null>(null);
   const [frameSrc, setFrameSrc] = useState<string>('');
@@ -435,6 +446,7 @@ export default function LiveDashboard({ filename, youtubeUrl, rtmpUrl, players, 
   const [liveMatchId, setLiveMatchId] = useState<string | null>(null);
   const [pipelineActive, setPipelineActive] = useState(false);
   const [pipelineStatus, setPipelineStatus] = useState("");
+  useEffect(() => { pipelineActiveRef.current = pipelineActive; }, [pipelineActive]);
 
   // ── analytics state ──────────────────────────────────────────────────────────
   const [elapsedSec, setElapsedSec] = useState(0);
@@ -527,9 +539,8 @@ export default function LiveDashboard({ filename, youtubeUrl, rtmpUrl, players, 
 
   // ── canvas tracker render loop ───────────────────────────────────────────────
   const playerNames = useMemo(() => {
-    const ids = [players?.p1, players?.p2, players?.p3, players?.p4];
-    return ids.map(id => playerList?.find(p => p.id === id)?.name);
-  }, [players, playerList]);
+    return slotIds.map(id => playerList?.find(p => p.id === id)?.name);
+  }, [slotIds, playerList]);
 
   const lastRenderFrame = useRef<number>(-1);
   const runRenderLoop = useCallback(() => {
@@ -544,10 +555,36 @@ export default function LiveDashboard({ filename, youtubeUrl, rtmpUrl, players, 
       rafRef.current = requestAnimationFrame(runRenderLoop);
       return;
     }
-    // Sync canvas resolution to video element size
-    if (canvas.width !== Math.round(rect.width) || canvas.height !== Math.round(rect.height)) {
-      canvas.width  = Math.round(rect.width);
-      canvas.height = Math.round(rect.height);
+    // Lay the canvas exactly over the visible picture (the video is
+    // letterboxed inside its box), so percentages hit the right pixels.
+    const vw = video.videoWidth || 16, vh = video.videoHeight || 9;
+    const fit = Math.min(rect.width / vw, rect.height / vh);
+    const cw = Math.round(vw * fit), ch = Math.round(vh * fit);
+    if (canvas.width !== cw || canvas.height !== ch) {
+      canvas.width = cw;
+      canvas.height = ch;
+    }
+    canvas.style.width = `${cw}px`;
+    canvas.style.height = `${ch}px`;
+    canvas.style.left = `${Math.round((rect.width - cw) / 2)}px`;
+    canvas.style.top = `${Math.round((rect.height - ch) / 2)}px`;
+    // The video may play faster than this computer can analyse: hold it at the
+    // edge of what has been analysed, and go on once there is some reserve.
+    if (pipelineActiveRef.current && analysedRef.current >= 0) {
+      const ahead = analysedRef.current / videoFPS.current - video.currentTime;
+      if (!video.paused && ahead < 0.25) {
+        waitingRef.current = true;
+        setWaiting(true);
+        video.pause();
+      } else if (waitingRef.current && ahead > 4) {
+        waitingRef.current = false;
+        setWaiting(false);
+        video.play().catch(() => {});
+      }
+    } else if (waitingRef.current) {
+      waitingRef.current = false;
+      setWaiting(false);
+      video.play().catch(() => {});
     }
     // FIX-H16: call renderTrackers on *every* RAF tick so interpolation
     // animates smoothly between 8fps CV payloads at 60fps display. The
@@ -560,24 +597,17 @@ export default function LiveDashboard({ filename, youtubeUrl, rtmpUrl, players, 
     if (frameNo !== lastRenderFrame.current) {
       // Nearest-frame lookup: exact match first, then closest stored frame
       payload = frameStore.current.get(frameNo) || null;
-      if (!payload && frameStore.current.size > 0) {
-        const keys = Array.from(frameStore.current.keys());
-        const closest = keys.reduce((a, b) =>
-          Math.abs(a - frameNo) <= Math.abs(b - frameNo) ? a : b
-        );
-        // Accept any frame within 10 seconds (wide window for paused video)
-        if (Math.abs(closest - frameNo) <= videoFPS.current * 10) {
-          payload = frameStore.current.get(closest) || null;
-        }
+      // A neighbouring frame will do; anything older would show boxes where
+      // the players no longer are.
+      for (let d = 1; !payload && d <= 3; d++) {
+        payload = frameStore.current.get(frameNo - d) || frameStore.current.get(frameNo + d) || null;
+      }
+      // After a jump in the video, don't glide in from the old place
+      if (lastRenderFrame.current >= 0 && Math.abs(frameNo - lastRenderFrame.current) > videoFPS.current) {
+        slotCacheRef.current = {};
+        ballCacheRef.current = null;
       }
       lastRenderFrame.current = frameNo;
-      payloadIsNew = !!payload;
-    } else if (frameStore.current.size > 0 && lastRenderFrame.current === -1) {
-      // Force render the latest frame when video hasn't started yet
-      const keys = Array.from(frameStore.current.keys());
-      const latest = Math.max(...keys);
-      payload = frameStore.current.get(latest) || null;
-      lastRenderFrame.current = latest;
       payloadIsNew = !!payload;
     } else {
       // Same frame as last tick — don't re-mutate the cache; let the lerp keep
@@ -591,10 +621,10 @@ export default function LiveDashboard({ filename, youtubeUrl, rtmpUrl, players, 
       canvas,
       payload,
       playerNames,
-      trackingMapRef.current,
       slotCacheRef.current,
       ballCacheRef,
       payloadIsNew,
+      video.paused ? 1 : INTERP_MS,
     );
     rafRef.current = requestAnimationFrame(runRenderLoop);
   }, [showTrackers, players, playerNames]);
@@ -605,6 +635,7 @@ export default function LiveDashboard({ filename, youtubeUrl, rtmpUrl, players, 
   }, [runRenderLoop]);
 
   const lastAnalyticsUpdate = useRef<number>(0);
+  const distRef = useRef<number[]>([0, 0, 0, 0]);
   const updateAnalytics = useCallback((payload: FramePayload) => {
     const now = Date.now();
     // Throttle analytics updates to 5fps (200ms) for non-event frames,
@@ -613,91 +644,50 @@ export default function LiveDashboard({ filename, youtubeUrl, rtmpUrl, players, 
     if (!hasEvents && now - lastAnalyticsUpdate.current < 200) return;
     lastAnalyticsUpdate.current = now;
 
-    // BUG-10 FIX: ball.speed is now a real km/h value from the backend.
-    // Also update maxSpeed from player speeds so it reflects real motion.
-    if (payload.ball?.visible && payload.ball.speed > 0) {
-      setMaxSpeed(p => Math.max(p, payload.ball!.speed));
-    }
-
     if (payload.players?.length) {
       // Auto-initialize playerCards from first frame if not yet set
       // (happens when user skips positioning step or cards weren't created)
       setPlayerCards(prev => {
         if (prev.length === 0 && payload.players.length > 0) {
-          const playerIds = [players?.p1, players?.p2, players?.p3, players?.p4];
-          return payload.players.map((pl, idx) => ({
-            id: playerIds[idx] || `p${idx}`,
-            name: playerList?.find(p => p.id === playerIds[idx])?.name || `P${idx + 1}`,
-            team: idx < 2 ? 1 : 2,
-            distance: 0, shots: 0, speed: 0, positionHistory: [],
+          return [0, 1, 2, 3].map(slot => ({
+            id: slotIdsRef.current[slot] || `p${slot}`,
+            name: playerList?.find(p => p.id === slotIdsRef.current[slot])?.name || `P${slot + 1}`,
+            team: slot < 2 ? 1 : 2,
+            distance: 0, shots: 0, speed: 0, topSpeed: 0, positionHistory: [],
           }));
         }
         return prev;
-      });
-
-      // Update tracking map
-      const nowMap = Date.now();
-      payload.players.forEach(pl => {
-        const tid = pl.tracking_id as number;
-        if (tid == null) return;
-        if (!trackingMapRef.current[tid]) {
-          // Find unused slot (0-3) — evict slots unseen for >10s (matches backend)
-          const used = Object.values(trackingMapRef.current)
-            .filter(v => nowMap - v.lastSeen < 10000)  // FIX-E: 2000→10000ms
-            .map(v => v.slot);
-          const available = [0, 1, 2, 3].find(s => !used.includes(s));
-          if (available !== undefined) {
-            trackingMapRef.current[tid] = { slot: available, lastSeen: nowMap };
-          }
-        } else {
-          trackingMapRef.current[tid].lastSeen = nowMap;
-        }
       });
 
 // BUG-1 FIX: setPlayerCards() wrapper was missing — the arrow function was a
       // dangling expression that evaluated to void every frame. Player distances,
       // speeds, and heatmap positionHistory were therefore NEVER updated.
       setPlayerCards(prev => prev.map((card, idx) => {
-        const p = payload.players.find(pl => {
-          const tid = pl.tracking_id as number;
-          if (tid == null) return false;
-          const mapped = trackingMapRef.current[tid]?.slot;
-          if (mapped !== undefined) return mapped === idx;
-          const legacySlot = typeof tid === 'number' ? tid : parseInt(String(tid).replace('p', ''), 10);
-          return legacySlot === idx;
-        });
+        const p = payload.players.find(pl => Number(pl.tracking_id) === idx);
         if (!p) return card;
 
-        // pos_3d = image-space % [0-100] — use directly for heatmap
-        // world_pos = court metres [0-10, 0-20] — use for accurate distance
+        // pos_3d = place on the court in % of its width and length; missing
+        // while the court is unknown, and then there is nothing to plot
         const pos3d = p.pos_3d;
-        const heatX = pos3d ? pos3d[0] : ((p.bbox[0] + p.bbox[2]) / 2);
-        const heatY = pos3d ? pos3d[1] : ((p.bbox[1] + p.bbox[3]) / 2);
 
         // Distance: prefer backend cumulative distance_m (already in metres)
         const backendTotalDist = p.distance_m;
         const backendSpeed = p.speed_kmh;
-        const newSpd = (backendSpeed != null && backendSpeed > 0 && backendSpeed < 120)
-          ? backendSpeed
-          : card.speed;
-
-        if (newSpd > 0) setMaxSpeed(prev => Math.max(prev, newSpd));
+        const newSpd = backendSpeed ?? card.speed;
 
         return {
           ...card,
-          positionHistory: [...card.positionHistory, [heatX, heatY] as [number, number]].slice(-120),
+          positionHistory: pos3d ? [...card.positionHistory, pos3d].slice(-3000) : card.positionHistory,
           distance: backendTotalDist != null && backendTotalDist > 0 ? backendTotalDist : card.distance,
           speed: newSpd,
+          topSpeed: Math.max(card.topSpeed, newSpd),
         };
       }));
 
       // Total distance = sum of all players' cumulative backend distances
-      const allBackendDists = payload.players
-        .map(pl => pl.distance_m || 0)
-        .filter(d => d > 0);
-      if (allBackendDists.length > 0) {
-        setTotalDist(allBackendDists.reduce((a, b) => a + b, 0));
-      }
+      // (kept per slot: a player who is hidden for a moment still counts)
+      payload.players.forEach(pl => { distRef.current[pl.id] = pl.distance_m || distRef.current[pl.id] || 0; });
+      setTotalDist(distRef.current.reduce((a, b) => a + b, 0));
     }
 
     // Shot feed: from stage7 events (event_type) + ball speed spikes
@@ -705,31 +695,21 @@ export default function LiveDashboard({ filename, youtubeUrl, rtmpUrl, players, 
       // Stage7 uses event_type (FOREHAND, BACKHAND, SMASH, SERVE, LOB, VOLLEY)
       const shotType = evt.shot_type || (evt as any).event_type;
       if (shotType && shotType !== 'BOUNCE') {
-        const playerIds = [players?.p1, players?.p2, players?.p3, players?.p4];
         const pid = evt.player_id ?? (evt as any).tracking_id;
-        const name = playerList?.find(pl => pl.id === playerIds[pid])?.name
+        const name = playerList?.find(pl => pl.id === slotIdsRef.current[pid])?.name
           || (pid != null ? `P${pid + 1}` : 'Unknown');
-        const speed = evt.speed || payload.ball?.speed || 0;
+        const speed = evt.speed || 0;
+        if (speed) setMaxSpeed(p => Math.max(p, speed));
+        // ts = time in the video, so the match page can show a real timeline
         setShotLog(prev => [
-          { type: String(shotType).toLowerCase(), player: name, ts: Date.now(), speed },
+          { type: String(shotType).toLowerCase(), player: name, ts: Math.round((payload.video_time ?? 0) * 1000), speed },
           ...prev,
-        ].slice(0, 30));
+        ]);
         setPlayerCards(prev => prev.map((c, i) => i === pid ? { ...c, shots: c.shots + 1 } : c));
       }
     });
 
-    // Also detect shots from ball speed spikes (>40 km/h) when no events
-    if ((!payload.events || payload.events.length === 0) && payload.ball?.visible && payload.ball.speed > 40) {
-      const prevSpeed = (window as any).__lastBallSpeed || 0;
-      if (payload.ball.speed > prevSpeed * 1.5 && payload.ball.speed > 50) {
-        setShotLog(prev => [
-          { type: 'shot', player: 'Unknown', ts: Date.now(), speed: payload.ball!.speed },
-          ...prev,
-        ].slice(0, 30));
-      }
-      (window as any).__lastBallSpeed = payload.ball.speed;
-    }
-  }, [players, playerList]);
+  }, [playerList]);
 
   // ── SSE ─────────────────────────────────────────────────────────────────────
   const reconnectAttemptsRef = useRef(0);
@@ -778,8 +758,6 @@ export default function LiveDashboard({ filename, youtubeUrl, rtmpUrl, players, 
       let d: CVMessage;
       try { d = JSON.parse(ev.data); } catch { return; }
 
-      if (isPausedRef.current && !d.type) return;
-
       if (d.type === "connected") return;
 
       if (d.type === "metadata") {
@@ -810,7 +788,11 @@ export default function LiveDashboard({ filename, youtubeUrl, rtmpUrl, players, 
 
       if (d.type === "models_ready") { console.log("🧠 Models:", d.status); return; }
       if (d.type === "court_ready") { console.log(`🏟️ Homography: ${d.homography ? '✅' : '⚠️'}`); return; }
-      if (d.type === "status") { if (d.message) setPipelineStatus(d.message); return; }
+      if (d.type === "status") {
+        if (d.message) setPipelineStatus(d.message);
+        if (typeof d.progress === "number") setProgressPct(d.progress);
+        return;
+      }
 
       // Shot events from stage7 — forward directly to shot feed.
       // FIX-H6: cast to any when reading event-shaped fields — shot_type /
@@ -820,7 +802,7 @@ export default function LiveDashboard({ filename, youtubeUrl, rtmpUrl, players, 
         const de = d as any;
         const shotType = de.shot_type || de.event_type || "SHOT";
         if (shotType && shotType !== "BOUNCE") {
-          const playerIds = [players?.p1, players?.p2, players?.p3, players?.p4];
+          const playerIds = slotIdsRef.current;
           const pid = de.player_id ?? de.tracking_id;
           const pidNum = pid != null ? Number(pid) : undefined;
           const name = (pidNum != null && playerIds[pidNum] != null)
@@ -839,13 +821,14 @@ export default function LiveDashboard({ filename, youtubeUrl, rtmpUrl, players, 
         // FIX-H9: mark complete so onerror/Retry know not to reconnect.
         hasCompletedRef.current = true;
         setPipelineActive(false);
+        setProgressPct(100);
+        if ((d as any).notice) setNotice((d as any).notice);
         setPhase(prev => {
           // BUG-4 FIX: also handle "live" phase — stream can complete while already live
           // (e.g. VOD finishes uploading). Without this, auto-play never fires on reconnects.
           if (prev === "buffering" || prev === "starting" || prev === "ready" || prev === "live") {
-            // Auto-play video — pipeline is done, start from beginning
-            setTimeout(() => videoRef.current?.play().catch(() => {}), 300);
-            return "live";
+            // Not started yet → offer Play; already playing → leave it alone
+            return prev === "live" ? "live" : "ready";
           }
           return prev;
         });
@@ -883,11 +866,14 @@ export default function LiveDashboard({ filename, youtubeUrl, rtmpUrl, players, 
 
       if (d.frame_number !== undefined) {
         const fn = d.frame_number;
+        if (d.fps) videoFPS.current = d.fps;       // exact rate: overlay and video stay in step
+        analysedRef.current = Math.max(analysedRef.current, fn);
         const prev = frameStore.current.get(fn);
         // Merge partial SSE payloads (ball-only from stage 3, then player-only from stage 4). JSON `null` uses ?? so we keep prior ball/players.
         const payload: FramePayload = {
           frame_number: fn,
           timestamp: prev?.timestamp ?? Date.now(),
+          video_time: (d as any).video_time,
           ball: d.ball ?? prev?.ball ?? null,
           players: d.players ?? prev?.players ?? [],
           events: d.events ?? prev?.events ?? [],
@@ -896,14 +882,15 @@ export default function LiveDashboard({ filename, youtubeUrl, rtmpUrl, players, 
 
         // Force immediate canvas re-render if this frame is currently displayed
         const currentFrame = Math.round((videoRef.current?.currentTime || 0) * videoFPS.current);
-        if (Math.abs(fn - currentFrame) <= videoFPS.current * 3) {
+        if (Math.abs(fn - currentFrame) <= 3) {
           // Reset lastRenderFrame so the render loop picks up the new data
           lastRenderFrame.current = -1;
         }
 
-        // Evict frames more than 10s behind current playback position
-        const evictBefore = currentFrame - Math.round(videoFPS.current * 10);
-        if (evictBefore > 0 && frameStore.current.size > 500) {
+        // Keep the whole match, so that seeking back shows the overlay again;
+        // only on extremely long sessions drop what lies far behind.
+        const evictBefore = currentFrame - Math.round(videoFPS.current * 60);
+        if (evictBefore > 0 && frameStore.current.size > 80000) {
           for (const k of Array.from(frameStore.current.keys())) {
             if (k < evictBefore) frameStore.current.delete(k);
             else break;
@@ -912,11 +899,12 @@ export default function LiveDashboard({ filename, youtubeUrl, rtmpUrl, players, 
 
         updateAnalytics(payload);
 
-        // Automatic AI point scoring from LiveCVPipeline
+        // Who won a rally is the AI's estimate: offered, not imposed
         if (Array.isArray(payload.events)) {
           for (const ev of payload.events as any[]) {
-            if (ev?.type === "point_scored" && ev.score) {
-              setAutoScore(ev.score as AutoScoreState);
+            if (ev?.type === "point_scored") {
+              const hint: PointHint = { id: `${fn}`, team: ev.scoring_team, reason: ev.reason, time: ev.video_time };
+              setPointHints(prev => prev.some(h => h.id === hint.id) ? prev : [...prev, hint]);
             }
           }
         }
@@ -929,6 +917,7 @@ export default function LiveDashboard({ filename, youtubeUrl, rtmpUrl, players, 
           // as soon as the FIRST real frame arrives so the user can play immediately.
           // The 2-second buffer was designed for batch pipelines that dump all
           // frames at once; for live streaming it just adds unnecessary delay.
+          // (a file waits for a few seconds of reserve, see runRenderLoop)
           setPhase(prev => (prev === "starting" || prev === "buffering") ? "ready" : prev);
         }
       }
@@ -977,6 +966,7 @@ export default function LiveDashboard({ filename, youtubeUrl, rtmpUrl, players, 
   const handleCalibComplete = useCallback(async (pts: CalibrationPoint[]) => {
     // BUG-FIX (Bug 1+2): Persist calibration points to backend so Stage 2 can use them.
     // Without this, the 12-point calibration was purely visual and had no effect on CV output.
+    calibratedRef.current = true;
     if (courtId) {
       const token = localStorage.getItem('token') || '';
       try {
@@ -997,6 +987,7 @@ export default function LiveDashboard({ filename, youtubeUrl, rtmpUrl, players, 
     setPhase("positioning");
   }, [courtId]);
 
+  const calibratedRef = useRef(false);
   const handleCalibUndo = useCallback(() => setCalibPts(p => p.slice(0, -1)), []);
   const handleCalibReset = useCallback(() => setCalibPts([]), []);
 
@@ -1014,14 +1005,21 @@ export default function LiveDashboard({ filename, youtubeUrl, rtmpUrl, players, 
     }
     launchingRef.current = true;
     console.log('[LiveDashboard] Positioning confirmed with map:', playerMap);
-    const ids = [players?.p1, players?.p2, players?.p3, players?.p4].filter(Boolean);
+    const ids = [
+      playerMap.nearLeft || players?.p1, playerMap.nearRight || players?.p2,
+      playerMap.farLeft || players?.p3, playerMap.farRight || players?.p4,
+    ];
+    setSlotIds(ids);
     const cards: PlayerCardData[] = ids.map((id, idx) => ({
       id: id || `p${idx}`,
       name: playerList?.find(p => p.id === id)?.name || `P${idx + 1}`,
-      team: idx < 2 ? 1 : 2, distance: 0, shots: 0, speed: 0, positionHistory: [],
+      team: idx < 2 ? 1 : 2, distance: 0, shots: 0, speed: 0, topSpeed: 0, positionHistory: [],
     }));
     setPlayerCards(cards);
     frameStore.current.clear();
+    analysedRef.current = -1;
+    distRef.current = [0, 0, 0, 0];
+    setNotice(null);
 
     const launch = async () => {
       try {
@@ -1152,11 +1150,8 @@ export default function LiveDashboard({ filename, youtubeUrl, rtmpUrl, players, 
               "event_recognition", "analytics",
             ],
             config: {
-              target_fps: 8,
-              max_width: 1280,
-              max_height: 720,
-              enable_face_recognition: false,
-              ball_confidence: 0.4,
+              // points clicked just now, or automatic court detection
+              use_calibration: calibratedRef.current,
             },
           });
           console.log('🚀 CV pipeline started:', job);
@@ -1164,14 +1159,14 @@ export default function LiveDashboard({ filename, youtubeUrl, rtmpUrl, players, 
           const pollJob = async () => {
             let completed = false;
             let attempts = 0;
-            const MAX_ATTEMPTS = 60; // 3 minutes max
+            const MAX_ATTEMPTS = 7200;
             while (!completed && attempts < MAX_ATTEMPTS) {
               await new Promise(resolve => setTimeout(resolve, 3000));
               attempts++;
               try {
                 const status = await api.getJobStatus(job.job_id);
                 console.log('📊 CV Job progress:', status.progress, '% -', status.status);
-                if (status.status === "completed" || status.status === "failed") {
+                if (["COMPLETED", "FAILED", "CANCELLED"].includes(status.status)) {
                   completed = true;
                   if (status.error) console.error('❌ CV processing failed:', status.error);
                 }
@@ -1180,11 +1175,13 @@ export default function LiveDashboard({ filename, youtubeUrl, rtmpUrl, players, 
                 completed = true;
               }
             }
-            if (attempts >= MAX_ATTEMPTS) console.warn('CV job poll timed out after 3 minutes');
           };
           pollJob();
         } catch (err) {
           console.error('Failed to trigger CV pipeline:', err);
+          setPipelineActive(false);
+          setPhase("ready");
+          setCvError(`The analysis could not be started: ${err instanceof Error ? err.message : err}`);
         }
 
       } catch (err) {
@@ -1209,6 +1206,12 @@ export default function LiveDashboard({ filename, youtubeUrl, rtmpUrl, players, 
     videoRef.current?.play().catch(() => { });
   };
   const handlePause = () => {
+    if (waitingRef.current) {          // user pauses while we wait for the analysis
+      waitingRef.current = false;
+      setWaiting(false);
+      setIsPaused(true); isPausedRef.current = true;
+      return;
+    }
     setIsPaused(v => { isPausedRef.current = !v; return !v; });
     if (!isPaused) videoRef.current?.pause();
     else videoRef.current?.play().catch(() => { });
@@ -1225,6 +1228,9 @@ export default function LiveDashboard({ filename, youtubeUrl, rtmpUrl, players, 
     // mark pipeline inactive, reset the launch guard, and fire-and-forget a
     // backend stop-live call so the backend flushes stats and shuts down.
     videoRef.current?.pause();
+    waitingRef.current = false;
+    setWaiting(false);
+    pipelineActiveRef.current = false;
     setMatchStopped(true);
     setPipelineActive(false);
     hasCompletedRef.current = true;
@@ -1257,19 +1263,23 @@ export default function LiveDashboard({ filename, youtubeUrl, rtmpUrl, players, 
   const [shareOpen, setShareOpen] = useState(false);
   const [sharePlayers, setSharePlayers] = useState<SharePlayer[]>([]);
 
+  const scoreRef = useRef<{ sets: { t1: number; t2: number }[] } | null>(null);
+
   // ── save ─────────────────────────────────────────────────────────────────────
   const handleSave = async () => {
-    const dur = Math.max(1, Math.round((Date.now() - startRef.current) / 60000));
-    const ids = [players?.p1, players?.p2, players?.p3, players?.p4].filter(Boolean) as string[];
+    const dur = Math.max(1, Math.round(
+      (analysedRef.current > 0 ? analysedRef.current / videoFPS.current : (Date.now() - startRef.current) / 1000) / 60));
+    const slots = slotIds as string[];
     const stats: Record<string, any> = {};
-    ids.forEach((id, i) => {
+    slots.forEach((id, i) => {
       const c = playerCards[i]; if (!id || !c) return;
       stats[id] = {
-        playerId: id, shotCount: c.shots, maxSpeed: +maxSpeed.toFixed(1),
+        playerId: id, shotCount: c.shots, maxSpeed: +c.topSpeed.toFixed(1),
         distance: Math.round(c.distance),
-        groundstrokes: shotLog.filter(s => s.player === c.name && ['groundstroke', 'forehand', 'backhand'].includes(s.type)).length,
+        groundstrokes: shotLog.filter(s => s.player === c.name && ['groundstroke', 'serve', 'forehand', 'backhand'].includes(s.type)).length,
         lobs: shotLog.filter(s => s.player === c.name && s.type === 'lob').length,
-        smashes: shotLog.filter(s => s.player === c.name && s.type === 'smash').length,
+        smashes: shotLog.filter(s => s.player === c.name && ['smash', 'bandeja'].includes(s.type)).length,
+        volleys: shotLog.filter(s => s.player === c.name && s.type === 'volley').length,
       };
     });
     document.title = 'PadelEngine';
@@ -1278,13 +1288,14 @@ export default function LiveDashboard({ filename, youtubeUrl, rtmpUrl, players, 
       team1: [players?.p1 || '', players?.p2 || ''],
       team2: [players?.p3 || '', players?.p4 || ''],
       playerStats: stats, shotLog, duration: dur,
+      ...(scoreRef.current?.sets.length ? { sets: scoreRef.current.sets } : {}),
       title: matchDetails?.title, level: matchDetails?.level,
       location: matchDetails?.location, notes: matchDetails?.notes,
     };
 
     // Build the roster for the share dialog BEFORE navigating — we still
     // have access to playerList/players at this point.
-    const roster: SharePlayer[] = ids.map((id, i) => {
+    const roster: SharePlayer[] = slots.map((id, i) => ({ id, i })).filter(r => r.id).map(({ id, i }) => {
       const pl = playerList?.find(p => p.id === id);
       return {
         id,
@@ -1308,7 +1319,7 @@ export default function LiveDashboard({ filename, youtubeUrl, rtmpUrl, players, 
           console.warn('[LiveDashboard] stop-live failed (continuing):', stopErr);
         }
         // 2) Persist UI-aggregated metadata + stats.
-        await api.updateMatch(liveMatchId, { metadata: meta, duration: dur, status: 'COMPLETED' });
+        await api.updateMatch(liveMatchId, { metadata: meta, duration: dur, status: 'COMPLETED' } as any);
         if (Object.keys(stats).length > 0) {
           await api.saveMatchStats(liveMatchId, stats, dur);
         }
@@ -1355,8 +1366,9 @@ export default function LiveDashboard({ filename, youtubeUrl, rtmpUrl, players, 
         <h1 className="text-base font-bold">🎾 Court Calibration</h1>
         <p className="text-xs text-[#8d8d8d]">{sourceName} — click 12 court keypoints in order</p>
       </div>
-      <div className="flex-shrink-0 w-full bg-black" style={{ aspectRatio: "16/9" }}>
-        <div className="relative w-full h-full">
+      {/* Box = exactly the picture, so a click's percentage is the picture's percentage */}
+      <div className="flex-shrink-0 w-full bg-black flex justify-center">
+        <div className="relative" style={{ aspectRatio: frameRatio, width: `min(100%, calc(72vh * ${frameRatio}))` }}>
           {frameLoading && (
             <div className="absolute inset-0 flex items-center justify-center bg-black z-10">
               <Loader2 className="w-8 h-8 animate-spin text-[#0f62fe]" />
@@ -1364,7 +1376,7 @@ export default function LiveDashboard({ filename, youtubeUrl, rtmpUrl, players, 
             </div>
           )}
           {calibrationFrame ? (
-            <img src={calibrationFrame} alt="Court" className="absolute inset-0 w-full h-full object-contain" draggable={false} />
+            <img src={calibrationFrame} alt="Court" onLoad={e => setFrameRatio(e.currentTarget.naturalWidth / e.currentTarget.naturalHeight || 16 / 9)} className="absolute inset-0 w-full h-full object-contain" draggable={false} />
           ) : !frameLoading && (
             // FIX-2 & FIX-3: Show error with retry button instead of silent black void
             <div className="absolute inset-0 flex flex-col items-center justify-center bg-[#0a0a0a] gap-3">
@@ -1397,6 +1409,15 @@ export default function LiveDashboard({ filename, youtubeUrl, rtmpUrl, players, 
         </div>
       )}
       <CalibrationStrip points={calibPts} onUndo={handleCalibUndo} onReset={handleCalibReset} />
+      <div className="px-4 py-3 bg-[#0d0d0d] flex items-center gap-3">
+        <button
+          onClick={() => { calibratedRef.current = false; setPhase("positioning"); }}
+          className="px-3 py-1.5 bg-[#0f62fe] hover:bg-[#0353e9] text-white text-xs font-bold"
+        >
+          Skip — detect the court automatically
+        </button>
+        <span className="text-xs text-[#8d8d8d]">Works when the whole court is filmed from behind one end. Otherwise click the 12 points.</span>
+      </div>
     </div>
   );
 
@@ -1583,7 +1604,7 @@ export default function LiveDashboard({ filename, youtubeUrl, rtmpUrl, players, 
           <div>
             <span className="text-sm font-bold">{matchDetails?.title || "Live Match"}</span>
             <span className="text-[10px] text-[#8d8d8d] ml-2">
-              {pipelineActive && isLivePhase ? `⚡ ${pipelineStatus || 'AI Processing'} · ${frameStore.current.size} frames · ${elapsedSec}s` : isReady ? "⏸ Ready — press Play" : isLivePhase ? `🔴 LIVE · ${elapsedSec}s` : cvError ? "⚠️ ERROR" : "⏳ LOADING"}
+              {pipelineActive && isLivePhase ? `⚡ ${pipelineStatus || 'Analysing'}${progressPct != null ? ` · ${Math.round(progressPct)}%` : ''}` : isReady ? "⏸ Ready — press Play" : isLivePhase ? `🔴 LIVE · ${elapsedSec}s` : cvError ? "⚠️ ERROR" : "⏳ LOADING"}
             </span>
           </div>
         </div>
@@ -1610,7 +1631,7 @@ export default function LiveDashboard({ filename, youtubeUrl, rtmpUrl, players, 
         <div className="w-64 xl:w-72 flex-shrink-0 flex flex-col gap-3 overflow-y-auto overflow-x-hidden p-3 border-r border-[#1e1e1e] bg-[#0d0d0d]">
           <div className="grid grid-cols-2 gap-2">
             {[
-              { icon: <Zap className="w-3 h-3 text-yellow-400" />, label: "Max Speed", val: `${maxSpeed.toFixed(0)} km/h`, col: "text-[#0f62fe]" },
+              { icon: <Zap className="w-3 h-3 text-yellow-400" />, label: "Fastest shot", val: `${maxSpeed.toFixed(0)} km/h`, col: "text-[#0f62fe]" },
               { icon: <TrendingUp className="w-3 h-3 text-green-400" />, label: "Distance", val: `${totalDist.toFixed(0)} m`, col: "text-amber-400" },
               { icon: <Activity className="w-3 h-3 text-purple-400" />, label: "Shots", val: `${shotLog.length}`, col: "text-emerald-400" },
               { icon: <Target className="w-3 h-3 text-blue-400" />, label: "Time", val: `${elapsedSec}s`, col: "text-purple-400" },
@@ -1672,10 +1693,10 @@ export default function LiveDashboard({ filename, youtubeUrl, rtmpUrl, players, 
               </div>
             ) : (
               <video ref={videoRef} src={videoUrl}
-                className="absolute inset-0 w-full h-full object-cover"
+                className="absolute inset-0 w-full h-full object-contain"
                 muted playsInline
                 onPlay={() => { setPhase("live"); setIsPaused(false); }}
-                onPause={() => setIsPaused(true)}
+                onPause={() => { if (!waitingRef.current) setIsPaused(true); }}
                 onTimeUpdate={() => setCurrentTime(videoRef.current?.currentTime || 0)}
               />
             )}
@@ -1683,7 +1704,7 @@ export default function LiveDashboard({ filename, youtubeUrl, rtmpUrl, players, 
             {!youtubeUrl && !rtmpUrl && (
               <canvas
                 ref={canvasRef}
-                className="absolute inset-0 w-full h-full pointer-events-none"
+                className="absolute pointer-events-none"
                 style={{ zIndex: 20, display: showTrackers ? "block" : "none" }}
               />
             )}
@@ -1694,9 +1715,24 @@ export default function LiveDashboard({ filename, youtubeUrl, rtmpUrl, players, 
                   <div className="w-16 h-16 rounded-full bg-emerald-600 flex items-center justify-center mx-auto cursor-pointer hover:bg-emerald-500 transition-colors" onClick={handlePlay}>
                     <Play className="w-8 h-8 fill-current text-white ml-1" />
                   </div>
-                  <p className="text-emerald-400 font-bold text-sm">Analysis Ready</p>
-                  <p className="text-[#8d8d8d] text-xs">{frameStore.current.size} frames pre-analysed</p>
+                  <p className="text-emerald-400 font-bold text-sm">{pipelineActive ? "Ready to play" : "Analysis complete"}</p>
+                  {pipelineActive && <p className="text-[#8d8d8d] text-xs">The analysis continues while you watch</p>}
                 </div>
+              </div>
+            )}
+
+            {waiting && (
+              <div className="absolute top-3 left-1/2 -translate-x-1/2 flex items-center gap-2 bg-black/80 px-3 py-1.5 rounded" style={{ zIndex: 30 }}>
+                <Loader2 className="w-4 h-4 animate-spin text-[#4589ff]" />
+                <span className="text-xs text-white">Analysing the next seconds…</span>
+              </div>
+            )}
+
+            {notice && !cvError && (
+              <div className="absolute bottom-3 left-3 right-3 flex items-center gap-2 bg-amber-500/20 border border-amber-500/40 px-3 py-2" style={{ zIndex: 31 }}>
+                <AlertCircle className="w-4 h-4 text-amber-400 flex-shrink-0" />
+                <span className="text-xs text-amber-100 flex-1">{notice}</span>
+                <button onClick={() => setNotice(null)} className="text-xs text-amber-300">Dismiss</button>
               </div>
             )}
 
@@ -1767,7 +1803,8 @@ export default function LiveDashboard({ filename, youtubeUrl, rtmpUrl, players, 
         {/* ── RIGHT: live score + heatmaps (scrollable) ── */}
         <div className="w-56 xl:w-64 flex-shrink-0 flex flex-col gap-3 overflow-y-auto overflow-x-hidden p-3 border-l border-[#1e1e1e] bg-[#0d0d0d]">
           {/* Live Score Widget */}
-          <ScoreManager externalScore={autoScore} />
+          <ScoreManager hints={pointHints} onHintDone={id => setPointHints(prev => prev.filter(h => h.id !== id))}
+            onScoreChange={s => { scoreRef.current = s; }} />
 
           {/* Player Heatmaps */}
           <div className="bg-[#161616] border border-[#393939] p-3 flex-1 flex flex-col min-h-0">
