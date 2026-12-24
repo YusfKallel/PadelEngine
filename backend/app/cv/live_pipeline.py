@@ -3,9 +3,10 @@
     video source ──(reader thread)──► chunks of frames ──► MatchAnalyzer ──► Redis
 
 Uploaded files and finished YouTube videos are analysed completely: the reader
-waits for the analysis. A true live stream cannot wait, so whole chunks are
-dropped when the computer falls behind (whole chunks, because the ball network
-needs consecutive frames).
+waits for the analysis. A live match cannot wait. The analysis then first saves
+work (it looks for the players less often) and only if that is not enough drops
+whole chunks, because the ball network needs consecutive frames. A lost
+connection is re-opened until someone presses Stop.
 
 All analysis lives in ``analyzer.py`` and works on video time. This module only
 moves data around: source, worker thread, Redis messages, bookkeeping.
@@ -18,24 +19,41 @@ import shutil
 import sys
 import threading
 import time
-from collections import Counter
+from collections import Counter, deque
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
 from loguru import logger
 
-from app.cv.rally import PadelAutoScorer  # noqa: F401  (public name of this module)
-
 DEFAULTS: dict[str, Any] = {
     "ball_fps": 15,             # analysed frames per second of video
-    "max_live_seconds": 3 * 3600,
+    "give_up_after": 30 * 60,   # s without a single picture before a live match is closed
     "queue_chunks": 3,
+    "live_queue_chunks": 10,    # about 5 s of reserve for a live match
     "ball_confidence": 0.5,     # TrackNet's training threshold
     "person_confidence": 0.3,
-    "golden_point": False,
+    "golden_point": None,       # None = find out from the match itself
 }
 CHUNK = 8                       # frames handed over at a time
+
+LIVE_SCHEMES = ("rtmp://", "rtmps://", "rtsp://", "rtsps://", "camera:")
+
+
+def open_capture(source: str) -> Any:
+    """OpenCV reader for a file, a network stream or ``camera:0``."""
+    import cv2
+    if source.startswith("camera:"):
+        n = int(source.split(":", 1)[1].strip() or 0)
+        cap = cv2.VideoCapture(n, cv2.CAP_DSHOW if os.name == "nt" else cv2.CAP_ANY)
+        cap.set(cv2.CAP_PROP_FRAME_WIDTH, 1280)
+        cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 720)
+        return cap
+    # TCP: a lost UDP packet would smear the picture and hide the ball
+    os.environ["OPENCV_FFMPEG_CAPTURE_OPTIONS"] = "rtsp_transport;tcp" if source.startswith("rtsp") else ""
+    return cv2.VideoCapture(source, cv2.CAP_FFMPEG, [cv2.CAP_PROP_OPEN_TIMEOUT_MSEC, 15000,
+                                                     cv2.CAP_PROP_READ_TIMEOUT_MSEC, 15000])
+
 
 # The models are shared between matches and are not re-entrant.
 _INFER_LOCK = threading.Lock()
@@ -55,6 +73,13 @@ def ffmpeg_exe() -> str:
         return imageio_ffmpeg.get_ffmpeg_exe()
     except Exception:  # noqa: BLE001
         return "ffmpeg"
+
+
+def _limit(frame: Any, width: int = 1280) -> Any:
+    """Smaller pictures: ten seconds of full-size video would fill the memory."""
+    import cv2
+    h, w = frame.shape[:2]
+    return frame if w <= width else cv2.resize(frame, (width, round(h * width / w)), interpolation=cv2.INTER_AREA)
 
 
 class LiveCVPipeline:
@@ -90,6 +115,15 @@ class LiveCVPipeline:
         self.player_log: list[tuple[int, float, int, float, float, float, float, tuple]] = []
         self._positions: dict[int, list[list[float]]] = {}
         self._last_player_log = -1.0
+        # live picture for the dashboard: (video time, JPEG with the overlay)
+        self.preview: deque[tuple[float, bytes]] = deque(maxlen=240)
+        self._pics: dict[float, Any] = {}
+        self._names: list[str] = []
+        self._load = 0.0                # analysis time / video time, smoothed
+        self._offline: str | None = None
+        self._read_frames = 0
+        self._read_t = 0.0
+        self._room = 3
 
     # ── lifecycle ───────────────────────────────────────────────────────────
     async def start(self) -> None:
@@ -167,7 +201,7 @@ class LiveCVPipeline:
         self._loop = asyncio.get_running_loop()
         reader_pool = ThreadPoolExecutor(1, thread_name_prefix="cv-read")
         infer_pool = ThreadPoolExecutor(1, thread_name_prefix="cv-infer")
-        q: asyncio.Queue = asyncio.Queue(maxsize=int(self.config["queue_chunks"]))
+        q: asyncio.Queue = asyncio.Queue()
         reader: asyncio.Future | None = None
         phase = "connect"
         try:
@@ -179,6 +213,7 @@ class LiveCVPipeline:
             phase = "open_video"
             await self._status("Opening the video")
             source = await self._resolve_source_url()
+            self._room = int(self.config["live_queue_chunks" if self.is_live else "queue_chunks"])
             reader = self._loop.run_in_executor(reader_pool, self._read, source, q)
             phase = "analyse"
             await self._consume(q, infer_pool)
@@ -217,7 +252,7 @@ class LiveCVPipeline:
             Models(person=person, ball=ball, court=court, device=mm.inference_device(),
                    ball_conf=float(self.config["ball_confidence"]),
                    person_conf=float(self.config["person_confidence"])),
-            calibration=self.calibration, golden_point=bool(self.config["golden_point"]))
+            calibration=self.calibration, golden_point=self.config["golden_point"])
 
     # ── source resolution ──────────────────────────────────────────────────
     async def _resolve_source_url(self) -> str:
@@ -246,7 +281,8 @@ class LiveCVPipeline:
             return resolved
 
         # RTMP/RTMPS — cv2 / ffmpeg handle directly
-        if u.startswith(("rtmp://", "rtmps://")):
+        if u.startswith(LIVE_SCHEMES):
+            self.is_live = True
             return u
 
         # Our own media server: http://localhost:8000/media/uploads/<file>
@@ -285,7 +321,7 @@ class LiveCVPipeline:
     def _put(self, q: asyncio.Queue, item: Any) -> None:
         """Hand a chunk over: wait for room, or for live drop the oldest."""
         def offer() -> bool:
-            if q.full():
+            if q.qsize() >= self._room:
                 if not self.is_live:
                     return False
                 q.get_nowait()
@@ -304,16 +340,14 @@ class LiveCVPipeline:
     def _read(self, source: str, q: asyncio.Queue) -> None:
         try:
             youtube = "youtube.com" in self.video_url or "youtu.be" in self.video_url
-            if youtube:
+            if self.is_live:
+                self._read_live(source, q, youtube)
+            elif youtube:
                 self._read_ffmpeg(source, q, youtube=True)
             else:
                 self._read_cv2(source, q)
         finally:
             async def end() -> None:
-                while q.full():
-                    if self._stop.is_set():
-                        q.get_nowait()
-                    await asyncio.sleep(0.02)
                 q.put_nowait(None)
             asyncio.run_coroutine_threadsafe(end(), self._loop)
 
@@ -323,10 +357,80 @@ class LiveCVPipeline:
             "type": "metadata", "fps": fps, "frame_number": -1,
             "duration_sec": self._duration, "is_live": self.is_live}), self._loop)
 
+    def _read_live(self, source: str, q: asyncio.Queue, youtube: bool) -> None:
+        """Read until Stop. Whenever the stream breaks, connect again; the match
+        clock keeps running meanwhile, so the statistics stay in step."""
+        t0 = last = time.monotonic()
+        wait = 1.0
+        while not self._stop.is_set():
+            before = self._read_frames
+            why = "the stream ended"
+            try:
+                if youtube:
+                    self._read_ffmpeg(source, q, youtube=True, offset=self._next_t(t0))
+                else:
+                    self._read_stream(source, q, self._next_t(t0))
+            except Exception as exc:  # noqa: BLE001
+                why = str(exc)
+            if self._stop.is_set():
+                return
+            if self._read_frames > before:
+                last, wait = time.monotonic(), 1.0
+            elif time.monotonic() - last > float(self.config["give_up_after"]):
+                logger.warning(f"CV {self.match_id}: no picture for a long time, closing the match")
+                if not self._read_frames:
+                    raise RuntimeError(f"no picture arrived from the stream ({why})")
+                return
+            self._offline = "Connection to the camera lost, reconnecting" if self._read_frames \
+                else "Waiting for the live picture"
+            logger.warning(f"CV {self.match_id}: {self._offline} ({why})")
+            self._stop.wait(wait)
+            wait = min(10.0, wait * 1.6)
+
+    def _next_t(self, t0: float) -> float:
+        """Match time at which a new connection starts."""
+        return max(self._read_t + 0.5, time.monotonic() - t0) if self._read_frames else 0.0
+
+    def _read_stream(self, source: str, q: asyncio.Queue, offset: float) -> None:
+        import cv2
+        cap = open_capture(source)
+        try:
+            if not cap.isOpened():
+                raise RuntimeError("cannot connect")
+            fps = cap.get(cv2.CAP_PROP_FPS) or 0
+            if not 5 <= fps <= 120:                 # streams often do not say: measure
+                n, a = 0, time.monotonic()
+                while n < 60 and time.monotonic() - a < 4 and cap.grab():
+                    n += 1
+                fps = min(120.0, max(5.0, n / max(0.2, time.monotonic() - a)))
+            step = max(1, round(fps / float(self.config["ball_fps"])))
+            if abs(fps / step - self._fps) > 0.01 or not self._read_frames:
+                self._set_clock(fps / step)
+            chunk, i, first, t = [], 0, None, offset
+            while not self._stop.is_set() and cap.grab():
+                ms = cap.get(cv2.CAP_PROP_POS_MSEC) or 0.0
+                first = ms if first is None else first
+                guess = offset + i / fps
+                stamp = offset + (ms - first) / 1000
+                if i % step == 0:
+                    ok, frame = cap.retrieve()
+                    if ok:
+                        # the stream's own clock, unless it is missing or jumps
+                        now = stamp if abs(stamp - guess) < 1.0 + 0.02 * i / fps else guess
+                        t = max(t + 0.2 / fps, now)
+                        chunk.append((t, _limit(frame)))
+                        self._read_frames += 1
+                        self._read_t, self._offline = t, None
+                        if len(chunk) == CHUNK:
+                            self._put(q, chunk)
+                            chunk = []
+                i += 1
+        finally:
+            cap.release()
+
     def _read_cv2(self, source: str, q: asyncio.Queue) -> None:
         import cv2
-        os.environ.setdefault("OPENCV_FFMPEG_CAPTURE_OPTIONS", "rw_timeout;30000000|timeout;30000000")
-        cap = cv2.VideoCapture(source, cv2.CAP_FFMPEG)
+        cap = open_capture(source)
         if not cap.isOpened():
             cap.release()
             logger.warning(f"CV {self.match_id}: OpenCV cannot open the source, trying ffmpeg")
@@ -334,24 +438,16 @@ class LiveCVPipeline:
         src_fps = cap.get(cv2.CAP_PROP_FPS) or 0
         if not 5 <= src_fps <= 240:
             src_fps = 30.0
-        total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0) if not self.is_live else 0
+        total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
         self._duration = total / src_fps if total > 0 else 0.0
         step = max(1, round(src_fps / float(self.config["ball_fps"])))
         self._set_clock(src_fps / step)
-        chunk, i, misses, t0 = [], 0, 0, time.monotonic()
+        chunk, i, misses = [], 0, 0
         while not self._stop.is_set():
             if not cap.grab():
                 misses += 1
-                if misses <= (40 if self.is_live else 5):
-                    time.sleep(0.25 if self.is_live else 0.0)
+                if misses <= 5:
                     continue
-                if self.is_live and time.monotonic() - t0 < float(self.config["max_live_seconds"]):
-                    logger.warning(f"CV {self.match_id}: stream stalled, reconnecting")
-                    cap.release()
-                    cap = cv2.VideoCapture(source, cv2.CAP_FFMPEG)
-                    if cap.isOpened():
-                        misses = 0
-                        continue
                 break
             misses = 0
             if i % step == 0:
@@ -362,17 +458,15 @@ class LiveCVPipeline:
                         self._put(q, chunk)
                         chunk = []
             i += 1
-            if self.is_live and time.monotonic() - t0 > float(self.config["max_live_seconds"]):
-                logger.info(f"CV {self.match_id}: live time limit reached")
-                break
         cap.release()
         if chunk:
             self._put(q, chunk)
-        if not self.is_live and not self._stop.is_set() and total and i < 0.9 * total:
+        if not self._stop.is_set() and total and i < 0.9 * total:
             logger.warning(f"CV {self.match_id}: OpenCV stopped at frame {i}/{total}; continuing with ffmpeg")
             self._read_ffmpeg(source, q, start=i / src_fps)
 
-    def _read_ffmpeg(self, source: str, q: asyncio.Queue, youtube: bool = False, start: float = 0.0) -> None:
+    def _read_ffmpeg(self, source: str, q: asyncio.Queue, youtube: bool = False,
+                     start: float = 0.0, offset: float = 0.0) -> None:
         """Raw frames through an ffmpeg pipe; copes with sources OpenCV refuses."""
         import subprocess
         import tempfile
@@ -404,19 +498,20 @@ class LiveCVPipeline:
                 self._set_clock(fps)
             else:
                 fps = float(self.config["ball_fps"])
-            chunk, i, size, t0 = [], 0, w * h * 3, time.monotonic()
+            chunk, i, size = [], 0, w * h * 3
             try:
                 while not self._stop.is_set():
                     raw = proc.stdout.read(size)
                     if len(raw) < size:
                         break
-                    chunk.append((start + i / fps, np.frombuffer(raw, np.uint8).reshape(h, w, 3)))
+                    self._read_t = offset + start + i / fps
+                    self._read_frames += 1
+                    self._offline = None
+                    chunk.append((self._read_t, np.frombuffer(raw, np.uint8).reshape(h, w, 3)))
                     i += 1
                     if len(chunk) == CHUNK:
                         self._put(q, chunk)
                         chunk = []
-                    if self.is_live and time.monotonic() - t0 > float(self.config["max_live_seconds"]):
-                        break
                 if chunk:
                     self._put(q, chunk)
             finally:
@@ -436,17 +531,31 @@ class LiveCVPipeline:
 
         def work(chunk: list | None) -> list:
             with _INFER_LOCK:
+                began = time.monotonic()
                 if chunk is None:
-                    return self._analyzer.finish()
-                out = []
-                for t, frame in chunk:
-                    h, w = frame.shape[:2]
-                    self._work_size = (w, h) if w <= 1280 else (1280, round(h * 1280 / w))
-                    out += self._analyzer.push(t, frame)
+                    out = self._analyzer.finish()
+                else:
+                    out = []
+                    for t, frame in chunk:
+                        h, w = frame.shape[:2]
+                        self._work_size = (w, h) if w <= 1280 else (1280, round(h * 1280 / w))
+                        if self.is_live:
+                            self._pics[t] = _limit(frame, 960)
+                        out += self._analyzer.push(t, frame)
+                    self._pace(time.monotonic() - began, len(chunk) / self._fps)
+                if self.is_live:
+                    self._draw(out)
                 return out
 
         while not self._stop.is_set():
-            chunk = await q.get()
+            try:
+                chunk = await asyncio.wait_for(q.get(), timeout=2.0)
+            except asyncio.TimeoutError:          # nothing arrives: say so, keep waiting
+                await self._status(self._offline or "Waiting for the video")
+                if await self._bus.exists(stop_key(self.match_id)):
+                    self.stopped = True
+                    self._stop.set()
+                continue
             samples = await self._loop.run_in_executor(pool, work, chunk)
             if chunk:
                 self._frames_seen += len(chunk)
@@ -459,7 +568,8 @@ class LiveCVPipeline:
             now = time.monotonic()
             if now - last_status > 1.0:
                 last_status = now
-                await self._status("Analysing the match" if not first else "Finding the court and the players")
+                await self._status(self._offline or (
+                    "Analysing the match" if not first else "Finding the court and the players"))
             if now - last_poll > 1.0:
                 last_poll = now
                 if await self._bus.exists(stop_key(self.match_id)):
@@ -468,6 +578,55 @@ class LiveCVPipeline:
         else:
             for s in await self._loop.run_in_executor(pool, work, None):
                 await self._publish(self._message(s))
+
+    def _pace(self, spent: float, video: float) -> None:
+        """Keep the analysis faster than the match: when time gets short, look
+        for the players less often (their movement is smooth, the ball's is not)."""
+        self._load += 0.12 * (spent / video - self._load)
+        self._paced = getattr(self, "_paced", 0) + 1
+        if self._paced < 12:                      # learn a change's effect before the next one
+            return
+        steps = (2, 3, 4, 6)
+        k = steps.index(self._analyzer.person_every)
+        want = k + 1 if self._load > 0.85 and k < 3 else k - 1 if self._load < 0.45 and k > 0 else k
+        if want != k:
+            self._analyzer.person_every, self._paced = steps[want], 0
+        if want != k or self._paced % 240 == 12:
+            logger.info(f"CV {self.match_id}: running at {1 / max(0.01, self._load):.1f}x match speed, "
+                        f"players every {self._analyzer.person_every} frames, dropped={self._dropped}")
+
+    def _draw(self, samples: list) -> None:
+        """Live picture with the overlay burnt in, for the dashboard."""
+        import cv2
+        for s in samples:
+            pic = self._pics.pop(s.t, None)
+            if pic is None:
+                continue
+            f = pic.shape[1] / self._work_size[0]
+            for slot, p in s.players.items():
+                x1, y1, x2, y2 = (int(v * f) for v in p["box"])
+                col = (254, 98, 15) if slot < 2 else (72, 161, 36)
+                cv2.rectangle(pic, (x1, y1), (x2, y2), col, 2)
+                name = self._names[slot] if slot < len(self._names) and self._names[slot] else f"P{slot + 1}"
+                y = max(16, y1)
+                cv2.rectangle(pic, (x1 - 1, y - 16), (x1 + 9 * len(name) + 6, y), col, -1)
+                cv2.putText(pic, name, (x1 + 3, y - 4), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (255, 255, 255), 1, cv2.LINE_AA)
+            if s.ball is not None and (s.seen or s.conf == 0.0):
+                cv2.circle(pic, (int(s.ball[0] * f), int(s.ball[1] * f)), 6, (61, 255, 216), 2, cv2.LINE_AA)
+            ok, jpg = cv2.imencode(".jpg", pic, [cv2.IMWRITE_JPEG_QUALITY, 80])
+            if ok:
+                self.preview.append((s.t, jpg.tobytes()))
+        if samples:
+            for t in [t for t in self._pics if t <= samples[-1].t]:
+                del self._pics[t]
+
+    async def correct_score(self, sets: list[dict], games: dict, p1: str, p2: str) -> dict[str, Any]:
+        """The real score, typed in by a person; the automatic count goes on from it."""
+        def work() -> dict[str, Any]:
+            with _INFER_LOCK:
+                self._analyzer.score.correct(sets, games, p1, p2)
+                return self._analyzer.score.snapshot()
+        return await asyncio.get_running_loop().run_in_executor(None, work)
 
     def _message(self, s: Any) -> dict[str, Any]:
         """One analysed frame in the shape the dashboard expects. Positions are
@@ -510,6 +669,8 @@ class LiveCVPipeline:
         pct = round(100 * self._video_t / self._duration, 1) if self._duration else None
         await self._publish({"type": "status", "message": text, "frame_number": -1,
                              "analysed_sec": round(self._video_t, 1), "duration_sec": self._duration,
+                             "speed": round(1 / self._load, 2) if self._load > 0.01 else None,
+                             "is_live": self.is_live, "offline": self._offline is not None,
                              "progress": min(100.0, pct) if pct is not None else None})
 
     @property

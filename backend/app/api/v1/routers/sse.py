@@ -413,6 +413,49 @@ async def _stream_legacy_local(
     )
 
 
+@router.get("/live-view/{match_id}")
+async def live_view(request: Request, match_id: str, token: str = Query(...)) -> StreamingResponse:
+    """The live picture with players and ball drawn in, as motion JPEG for an <img>.
+
+    It runs a few seconds behind the camera, exactly as far as the analysis, so
+    picture, shots and score belong together."""
+    from app.core.security import decode_token
+    from app.cv.live_pipeline import get_live_pipeline
+    try:
+        decode_token(token, expected_type="access")
+    except Exception as exc:
+        raise HTTPException(status_code=401, detail="Invalid or expired token") from exc
+
+    async def pictures() -> AsyncGenerator[bytes, None]:
+        shown, clock = -1.0, None              # clock: wall time minus match time
+        idle = 0.0
+        while idle < 60 and not await request.is_disconnected():
+            pipe = get_live_pipeline(match_id)
+            todo = [p for p in list(pipe.preview) if p[0] > shown] if pipe else []
+            if not todo:
+                idle += 0.05
+                await asyncio.sleep(0.05)
+                continue
+            idle, now = 0.0, time.monotonic()
+            # pictures are finished in groups; spread them out evenly again
+            if clock is None or now - clock > todo[-1][0] + 1.0 or todo[-1][0] - (now - clock) > 4.0:
+                clock = now - todo[0][0] + 0.7
+            t, jpg = todo[0]
+            late = now - (clock + t)
+            if late < 0:
+                await asyncio.sleep(min(0.2, -late))
+                continue
+            for t2, j2 in todo:                # skip what should have been shown already
+                if clock + t2 <= now:
+                    t, jpg = t2, j2
+            shown = t
+            yield b"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: " + str(len(jpg)).encode() \
+                + b"\r\n\r\n" + jpg + b"\r\n"
+
+    return StreamingResponse(pictures(), media_type="multipart/x-mixed-replace; boundary=frame",
+                             headers={"Cache-Control": "no-store", "Content-Encoding": "identity"})
+
+
 @router.get("/stream-events")
 async def stream_match_events(
     request: Request,

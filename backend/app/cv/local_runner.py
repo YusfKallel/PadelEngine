@@ -36,7 +36,7 @@ class LocalCVRunner:
             match_id=match_id,
             video_url=match_row.videoUrl or "",
             # for YouTube the pipeline finds out by itself
-            is_live=bool(config.get("is_live", source_type in ("RTMP", "YOUTUBE"))),
+            is_live=bool(config.get("is_live", source_type in ("RTMP", "RTSP", "CAMERA", "YOUTUBE"))),
             config=config,
             player_mapping=_obj(match_row.metadata).get("playerMapping") or {},
             # the 12 points the user clicked on the calibration screen
@@ -44,6 +44,13 @@ class LocalCVRunner:
             calibration=_obj(court.cameraConfig).get("calibrationPoints")
             if court and config.get("use_calibration", True) else None,
         )
+        for i in range(4):
+            member = pipeline.player_map.get(f"p{i}")
+            try:
+                row = await db.member.find_unique(where={"id": member}) if member else None
+                pipeline._names.append((row.name or "").split(" ")[0].encode("ascii", "ignore").decode() if row else "")  # noqa: SLF001
+            except Exception:  # noqa: BLE001 - names are decoration
+                pipeline._names.append("")  # noqa: SLF001
         register(match_id, pipeline)
         try:
             await pipeline.start()
