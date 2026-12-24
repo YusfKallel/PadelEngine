@@ -24,8 +24,18 @@ let tray = null;
 let staticServer = null;
 let isQuitting = false;
 
+// This build is only the interface: it has no database, backend or AI. When it
+// sits inside the project folder, open the complete app there instead.
+const completeApp = path.resolve(path.dirname(process.execPath), '..', '..', '..', 'PadelEngine.exe');
+const hasCompleteApp = app.isPackaged
+  && fs.existsSync(completeApp)
+  && fs.existsSync(path.join(path.dirname(completeApp), 'resources', 'python', 'python.exe'));
+if (hasCompleteApp) {
+  spawn(completeApp, [], { cwd: path.dirname(completeApp), detached: true, stdio: 'ignore' }).unref();
+}
+
 // Ensure single instance like a Microsoft Store app
-const gotLock = app.requestSingleInstanceLock();
+const gotLock = !hasCompleteApp && app.requestSingleInstanceLock();
 if (!gotLock) {
   app.quit();
 } else {
@@ -174,6 +184,7 @@ async function createWindow() {
 }
 
 app.whenReady().then(() => {
+  if (!gotLock) return undefined;
   app.setAppUserModelId('com.padelengine.desktop');
   createTray();
   return createWindow();
