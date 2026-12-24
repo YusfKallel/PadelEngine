@@ -85,6 +85,25 @@ class CourtDetectionStage:
 
 
     def _detect_court(self, frame_paths: list[str]) -> dict[str, Any]:
+        # Same solver as the live pipeline
+        from app.cv import court
+        from app.cv.models.model_manager import model_manager
+        model = model_manager.get_model("court_keypoints_detector")
+        frames = [f for f in (cv2.imread(p) for p in frame_paths) if f is not None]
+        if model is not None and frames:
+            bg = court.background(frames)
+            kps = court.detect_keypoints(bg, model)
+            view = court.view_from_keypoints(bg, kps) if kps is not None else None
+            if view is not None:
+                return {
+                    "homography_matrix": view.H.tolist(),
+                    "image_corners": view.to_image(WORLD_CORNERS).tolist(),
+                    "world_corners": WORLD_CORNERS.tolist(),
+                    "confidence": 1.0,
+                    "court_type": "standard_padel",
+                    "court_dimensions": {"length": COURT_LENGTH, "width": COURT_WIDTH},
+                }
+
         all_corners: list[np.ndarray] = []
 
         for fp in frame_paths:
@@ -248,15 +267,15 @@ class CourtDetectionStage:
 
             # Known world positions for all 12 CORNER_LABELS:
             # Far Left (0,0), Far Right (10,0)
-            # Left Service T Opp (0,6.5), Center T Opp (5,6.5), Right Service T Opp (10,6.5)
+            # Left Service T Opp (0,3.05), Center T Opp (5,3.05), Right Service T Opp (10,3.05)
             # Left Net (0,10), Right Net (10,10)
-            # Left Service T Player (0,13.5), Center T Player (5,13.5), Right Service T Player (10,13.5)
+            # Left Service T Player (0,16.95), Center T Player (5,16.95), Right Service T Player (10,16.95)
             # Near Left (0,20), Near Right (10,20)
             all_world = np.array([
                 [0.0,  0.0],   [10.0,  0.0],
-                [0.0,  6.5],   [5.0,   6.5],  [10.0,  6.5],
+                [0.0,  3.05],  [5.0,   3.05], [10.0,  3.05],
                 [0.0, 10.0],   [10.0, 10.0],
-                [0.0, 13.5],   [5.0,  13.5],  [10.0, 13.5],
+                [0.0, 16.95],  [5.0,  16.95], [10.0, 16.95],
                 [0.0, 20.0],   [10.0, 20.0],
             ], dtype=np.float32)
 
