@@ -12,6 +12,7 @@ Models are loaded lazily on first get_model() call.
 """
 from __future__ import annotations
 
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -23,13 +24,15 @@ class ModelManager:
     def __init__(self) -> None:
         self._models    : dict[str, Any]  = {}
         self._model_info: dict[str, dict] = {}
+        self._lock = threading.RLock()       # start-up warm-up and first match overlap
 
     # ── public API ────────────────────────────────────────────────────────────
 
     def get_model(self, name: str) -> Any | None:
         if name in self._models:
             return self._models[name]
-        return self._load_model(name)
+        with self._lock:
+            return self._models.get(name) or self._load_model(name)
 
     def get_model_info(self, name: str) -> dict:
         return self._model_info.get(name, {"loaded": False, "name": name})
@@ -47,6 +50,13 @@ class ModelManager:
             name: self._model_info.get(name, {"loaded": False, "name": name})
             for name in ALL
         }
+
+    async def reload_model(self, name: str, weights_url: str | None = None) -> None:
+        """Forget a loaded model so that the next use reads the weights again."""
+        if weights_url:
+            raise ValueError("Loading weights from a URL is not supported; replace the file in the weights folder.")
+        self._models.pop(name, None)
+        self._model_info.pop(name, None)
 
     def unload_all(self) -> None:
         self._models.clear()
@@ -75,10 +85,19 @@ class ModelManager:
         if s.USE_MPS:
             return "mps"
         if s.USE_GPU:
-            return f"cuda:{s.CUDA_DEVICE_ID}"
-        # Auto-probe: if the user hasn't opted in but MPS is available, use it.
+            # USE_GPU=true with a CPU-only PyTorch build used to fail every model load
+            try:
+                import torch
+                if torch.cuda.is_available():
+                    return f"cuda:{s.CUDA_DEVICE_ID}"
+                logger.warning("USE_GPU=true but PyTorch sees no CUDA device; using the CPU")
+            except Exception:  # noqa: BLE001
+                pass
+        # Auto-probe: use whatever accelerator PyTorch can actually see.
         try:
             import torch
+            if torch.cuda.is_available():
+                return f"cuda:{s.CUDA_DEVICE_ID}"
             if torch.backends.mps.is_available() and torch.backends.mps.is_built():
                 logger.info("LiveCV: auto-selected MPS (Apple Silicon GPU) — set USE_MPS=false in .env to override")
                 return "mps"
@@ -89,6 +108,46 @@ class ModelManager:
     def inference_device(self) -> str:
         """Torch device for inference tensors — must match `_load_model` placement."""
         return self._device()
+
+    # ── CPU acceleration (OpenVINO) ───────────────────────────────────────────
+
+    def _cache_dir(self) -> Path:
+        """Writable folder for converted models (the weights folder of an
+        installed app may be read-only)."""
+        from app.core.config import get_settings
+        d = Path(get_settings().LOCAL_STORAGE_DIR).resolve().parent / "model_cache"
+        d.mkdir(parents=True, exist_ok=True)
+        return d
+
+    @staticmethod
+    def _has_openvino() -> bool:
+        import importlib.util
+        return importlib.util.find_spec("openvino") is not None
+
+    def _yolo(self, weights: str, device: str) -> Any:
+        """YOLO model; on CPU converted once to OpenVINO, several times faster
+        for the same detections. Falls back to PyTorch on any problem."""
+        from ultralytics import YOLO
+        if device == "cpu" and self._has_openvino():
+            import shutil
+            src = Path(weights)
+            tag = f"{src.parent.name}_{src.stem}_{src.stat().st_size}"
+            pt = self._cache_dir() / f"{tag}.pt"
+            ov = self._cache_dir() / f"{tag}_openvino_model"
+            try:
+                if not (ov / f"{tag}.xml").exists():
+                    logger.info(f"Converting {src.name} for fast CPU inference (first run only)…")
+                    shutil.copyfile(src, pt)
+                    YOLO(str(pt)).export(format="openvino", dynamic=True, imgsz=640, verbose=False)
+                    pt.unlink(missing_ok=True)
+                return YOLO(str(ov), task="detect")
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(f"OpenVINO conversion of {src.name} failed ({exc}); using PyTorch")
+                shutil.rmtree(ov, ignore_errors=True)
+        model = YOLO(weights)
+        if device != "cpu":
+            model.to(device)
+        return model
 
     # ── loader ────────────────────────────────────────────────────────────────
 
@@ -140,6 +199,11 @@ class ModelManager:
                 model.eval()
                 if device != "cpu":
                     model.to(device)
+                elif self._has_openvino():
+                    try:
+                        model = OpenVinoTrackNet(model, in_dim, str(self._cache_dir()))
+                    except Exception as exc:  # noqa: BLE001
+                        logger.warning(f"OpenVINO unavailable for TrackNet ({exc}); using PyTorch")
 
                 self._models[name]     = model
                 self._model_info[name] = {
@@ -189,16 +253,12 @@ class ModelManager:
 
             # ── Padel player detector (YOLOv8m fine-tuned on padel) ────────
             elif name == "person_detector":
-                from ultralytics import YOLO
-
                 weights = settings.YOLO_PERSON_WEIGHTS
                 if not Path(weights).exists():
                     logger.warning(f"Person weights not found at {weights}, using yolov8m.pt")
                     weights = "yolov8m.pt"
 
-                model = YOLO(weights)
-                if device != "cpu":
-                    model.to(device)
+                model = self._yolo(weights, device)
 
                 self._models[name]     = model
                 self._model_info[name] = {
@@ -263,6 +323,25 @@ class ModelManager:
         except Exception as exc:
             logger.error(f"Failed to load model {name!r}: {exc}", exc_info=True)
             return None
+
+
+class OpenVinoTrackNet:
+    """Drop-in for the PyTorch TrackNet module on CPU: tensor in, tensor out."""
+
+    def __init__(self, module: Any, in_dim: int, cache_dir: str) -> None:
+        import openvino as ov
+        import torch
+        example = torch.zeros(1, in_dim, 288, 512)
+        try:
+            ov_model = ov.convert_model(torch.export.export(module, (example,)))
+        except Exception:  # noqa: BLE001 - older PyTorch / OpenVINO pairs
+            ov_model = ov.convert_model(module, example_input=example, input=[1, in_dim, 288, 512])
+        self._net = ov.Core().compile_model(
+            ov_model, "CPU", {"PERFORMANCE_HINT": "LATENCY", "CACHE_DIR": cache_dir})
+
+    def __call__(self, x: Any) -> Any:
+        import torch
+        return torch.from_numpy(self._net([x.numpy()])[0].copy())
 
 
 model_manager = ModelManager()
