@@ -201,7 +201,7 @@ def setup_rate_limiting(
         RateLimitMiddleware,
         requests_per_second=requests_per_second,
         burst_size=burst_size,
-        exclude_paths=["/health", "/docs", "/redoc", "/openapi.json", "/metrics",
+        exclude_paths=["/health", "/media", "/docs", "/redoc", "/openapi.json", "/metrics",
                        "/api/v1/stream-json", "/api/v1/stream-events",
                        "/api/v1/stream-stats", "/api/v1/ws"],
     )
