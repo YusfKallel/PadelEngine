@@ -1,4 +1,4 @@
-const { app, BrowserWindow } = require('electron');
+const { app, BrowserWindow, powerSaveBlocker } = require('electron');
 const { spawn, execFile } = require('node:child_process');
 const { promisify } = require('node:util');
 const http = require('node:http');
@@ -239,7 +239,8 @@ function startOllama() {
 // ─── App ─────────────────────────────────────────────────────────────────────
 async function start() {
   openLog();
-  window = new BrowserWindow({ width: 1440, height: 920, minWidth: 1000, minHeight: 700, title: 'PadelEngine', backgroundColor: '#0d0d0d', autoHideMenuBar: true });
+  window = new BrowserWindow({ width: 1440, height: 920, minWidth: 1000, minHeight: 700, title: 'PadelEngine', backgroundColor: '#0d0d0d', autoHideMenuBar: true, webPreferences: { backgroundThrottling: false } });
+  powerSaveBlocker.start('prevent-app-suspension'); // the PC must not fall asleep during a match
   let failedWeb;
   try { await startFrontend(); } catch (error) { failedWeb = error; }
   await window.loadURL(startScreen()).catch(() => {});
