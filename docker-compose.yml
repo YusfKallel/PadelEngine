@@ -155,9 +155,9 @@ services:
     deploy:
       resources:
         limits:
-          memory: 2G
+          memory: 5G        # the AI models run inside this container
         reservations:
-          memory: 1G
+          memory: 2G
 
   # ─── CV Worker (GPU-enabled) ────────────────────────────────────────────────
   worker-cv:

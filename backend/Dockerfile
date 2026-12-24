@@ -32,9 +32,10 @@ RUN mkdir -p /app/data/storage /app/data/models
 
 EXPOSE 8000
 
-# Use uvloop for better performance
+# One worker: a running analysis lives in this process, and every extra worker
+# would load its own copy of the AI models
 CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", \
-    "--workers", "2", "--loop", "uvloop", "--http", "httptools"]
+    "--workers", "1", "--loop", "uvloop", "--http", "httptools"]
 
 # ─── Development image ─────────────────────────────────────────────────────────
 FROM deps AS development
