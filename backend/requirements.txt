@@ -40,7 +40,7 @@ supervision>=0.21.0
 openvino>=2024.6.0            # several times faster CPU inference (optional; falls back to PyTorch)
 filterpy>=1.4.5
 onnxruntime-gpu>=1.18.0; platform_system != "Windows"
-onnxruntime>=1.18.0; platform_system == "Windows"
+onnxruntime-directml>=1.20.0; platform_system == "Windows"   # AI on any graphics card
 fakeredis>=2.23.0
 
 # ── Video Processing ─────────────────────────────────────────────────────────

@@ -149,6 +149,31 @@ class ModelManager:
             model.to(device)
         return model
 
+    def _fast(self, name: str, device: str) -> Any | None:
+        """The converted network on the fastest processor of this computer;
+        None = use the original weights."""
+        folder = Path(__file__).resolve().parents[4] / "weights" / "fast"
+        for d in (Path(self._weights_dir()) / "fast", folder):
+            if (d / "selftest.npz").exists():
+                folder = d
+                break
+        else:
+            return None
+        if device != "cpu" or not self._has_openvino():
+            return None
+        try:
+            from app.cv.models.accel import BallNet, PersonNet
+            return (BallNet if name == "tracknet_ball_detector" else PersonNet)(folder, self._cache_dir())
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"AI speed: fast {name} not available ({exc}); using the original network")
+            return None
+
+    @staticmethod
+    def _weights_dir() -> str:
+        import os
+        from app.core.config import get_settings
+        return os.getenv("CV_MODEL_DIR") or str(Path(get_settings().YOLO_PERSON_WEIGHTS).parent.parent)
+
     # ── loader ────────────────────────────────────────────────────────────────
 
     def _load_model(self, name: str) -> Any | None:
@@ -166,6 +191,13 @@ class ModelManager:
                 if not Path(weights).exists():
                     logger.error(f"TrackNet weights not found: {weights}")
                     return None
+
+                fast = self._fast(name, device)
+                if fast is not None:
+                    self._models[name] = fast
+                    self._model_info[name] = {"loaded": True, "weights": weights, "type": "tracknetv3-fast",
+                                              "seq_len": 8, "bg_mode": "concat", "in_dim": 27, "device": device}
+                    return fast
 
                 ckpt = torch.load(weights, map_location="cpu", weights_only=False)
 
@@ -258,7 +290,7 @@ class ModelManager:
                     logger.warning(f"Person weights not found at {weights}, using yolov8m.pt")
                     weights = "yolov8m.pt"
 
-                model = self._yolo(weights, device)
+                model = self._fast(name, device) or self._yolo(weights, device)
 
                 self._models[name]     = model
                 self._model_info[name] = {

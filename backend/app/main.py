@@ -118,8 +118,10 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     # Pre-warm CV models in background so first analysis starts immediately
     async def _prewarm_models():
         try:
+            from app.cv.models.accel import full_speed
             from app.cv.models.model_manager import model_manager
             import asyncio as _asyncio
+            full_speed()
             loop = _asyncio.get_event_loop()
             # Only pre-warm models used in the live pipeline (tracknet + yolo)
             # InpaintNet is NOT pre-warmed — it's not used in the live pipeline
