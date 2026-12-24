@@ -13,18 +13,71 @@ from app.cv.pipeline_orchestrator import PipelineOrchestrator
 
 
 class LocalCVRunner:
-    """Runs the CV pipeline locally in the background without Celery."""
+    """Runs the analysis of a match, in the API process or in a Celery worker."""
 
     @staticmethod
-    async def process_match(match_id: str, job_id: str, stages: list[str] | None = None, config: dict = {}) -> None:
+    async def _run_pipeline(db: Any, match_row: Any, job_id: str, config: dict, source_type: str) -> str | None:
+        """Returns a hint for the user when the result is incomplete."""
+        import json
+
+        from app.cv.live_pipeline import LiveCVPipeline, register, unregister
+        from app.cv.persistence import save_results
+
+        match_id = match_row.id
+
+        def _obj(raw: Any) -> dict:
+            try:
+                return json.loads(raw) if isinstance(raw, str) else dict(raw or {})
+            except (TypeError, ValueError):
+                return {}
+
+        court = await db.court.find_unique(where={"id": match_row.courtId})
+        pipeline = LiveCVPipeline(
+            match_id=match_id,
+            video_url=match_row.videoUrl or "",
+            # for YouTube the pipeline finds out by itself
+            is_live=bool(config.get("is_live", source_type in ("RTMP", "YOUTUBE"))),
+            config=config,
+            player_mapping=_obj(match_row.metadata).get("playerMapping") or {},
+            # the 12 points the user clicked on the calibration screen
+            # (False = "detect automatically": ignore points saved for this court)
+            calibration=_obj(court.cameraConfig).get("calibrationPoints")
+            if court and config.get("use_calibration", True) else None,
+        )
+        register(match_id, pipeline)
+        try:
+            await pipeline.start()
+            waiter = asyncio.ensure_future(pipeline.wait())
+            while not waiter.done():
+                await asyncio.wait({waiter}, timeout=5.0)
+                await db.cvprocessingjob.update(where={"id": job_id}, data={
+                    "currentStage": "analysis", "progressPercentage": round(pipeline.progress, 1),
+                    "processedFrames": pipeline._frames_seen})  # noqa: SLF001
+            waiter.result()
+            # Save before "complete" is announced, so that whoever reacts to it
+            # finds the numbers. A failed run keeps what it had analysed.
+            if pipeline.events or pipeline.player_log:
+                await save_results(db, match_id, pipeline)
+        finally:
+            unregister(match_id)
+        if pipeline.error:
+            raise RuntimeError(pipeline.error)
+        if pipeline.summary()["court_source"] == "none" and not pipeline.stopped:
+            return ("No padel court was recognised in this video, so there are no distances, speeds or shots. "
+                    "Film the whole court from behind one end, or mark the 12 court points by hand.")
+        return None
+
+    @staticmethod
+    async def process_match(match_id: str, job_id: str, stages: list[str] | None = None, config: dict | None = None) -> None:
         """Background task entry point for CV processing."""
+        config = config or {}
         await db_client.connect()  # idempotent — no-op if already connected
         db = db_client.client
 
         # Ensure job is set to RUNNING
         await db.cvprocessingjob.update(
             where={"id": job_id},
-            data={"status": "RUNNING"},
+            data={"status": "RUNNING", "startedAt": datetime.now(UTC)},
         )
 
         # BUG-FIX: Publish a startup heartbeat IMMEDIATELY so the SSE stall timer
@@ -33,7 +86,7 @@ class LocalCVRunner:
         await _rm.connect()
         hb = {
             "type": "status",
-            "message": "pipeline_starting",
+            "message": "Starting",
             "match_id": match_id,
             "frame_number": -1,
             "ball": None,
@@ -63,6 +116,7 @@ class LocalCVRunner:
             await redis_manager.publish(f"live_tracking:{match_id}", hb)
             await redis_manager.publish(f"live_players:{match_id}", hb)
 
+        notice: str | None = None
         try:
             # ── LIVE PATH ────────────────────────────────────────────────────────
             # For YouTube LIVE or RTMP sources, the 9-stage orchestrator is the
@@ -94,88 +148,9 @@ class LocalCVRunner:
             )
 
             if is_live_source and not force_orchestrator:
-                from app.cv.live_pipeline import LiveCVPipeline, register, unregister
-                import json as _json
-
-                # Pull player mapping persisted by /assign-players so the live
-                # pipeline can attribute stats to member IDs on stop().
-                player_map = {}
-                meta_raw = getattr(match_row, "metadata", "{}") or "{}"
-                try:
-                    meta = _json.loads(meta_raw) if isinstance(meta_raw, str) else meta_raw
-                    player_map = meta.get("playerMapping", {}) or {}
-                except Exception:
-                    player_map = {}
-
-                # Live stream = YouTube URL (unless explicitly marked VOD) or RTMP.
-                # Uploaded files, local videos, and YouTube VODs are finite.
-                if "is_live" in config:
-                    is_live = bool(config.get("is_live"))
-                elif source_type == "RTMP":
-                    is_live = True
-                elif source_type == "YOUTUBE":
-                    is_live = True  # conservative: assume live; pipeline detects EOF anyway
-                else:
-                    is_live = False  # UPLOAD / FILE / LOCAL / unknown
-
-                pipeline = LiveCVPipeline(
-                    match_id=match_id,
-                    video_url=match_row.videoUrl or "",
-                    is_live=bool(is_live),
-                    config=config,
-                    player_mapping=player_map,
-                )
-                register(match_id, pipeline)
-                await pipeline.start()
-                try:
-                    # Wait for the pipeline task to finish naturally OR until
-                    # stop() is called from the /stop endpoint. The pipeline
-                    # bounds itself via max_live_seconds / max_frames.
-                    await pipeline._task  # noqa: SLF001
-                finally:
-                    unregister(match_id)
-                    # FIX-C: Persist live pipeline stats → PlayerStatistics so the
-                    # metrics panel (distance, max_speed, shots) is populated.
-                    # Previously summary() was never called → DB rows never written.
-                    try:
-                        summary = pipeline.summary()
-                        for slot_str, pdata in summary.get("players", {}).items():
-                            member_id = player_map.get(f"p{slot_str}")
-                            if not member_id:
-                                continue
-                            stats_row = {
-                                "totalDistance"   : round(float(pdata.get("distance_m", 0)), 2),
-                                "maxSpeed"        : round(float(pdata.get("max_speed_kmh", 0)), 2),
-                                "avgSpeed"        : 0.0,
-                                "caloriesBurned"  : round(float(pdata.get("distance_m", 0)) * 0.05, 1),
-                                "positionHeatmap" : "[]",
-                                "performanceScore": 0.0,
-                                "consistencyIndex": 0.0,
-                                "aggressionIndex" : 0.0,
-                            }
-                            await db.playerstatistics.upsert(
-                                where={"memberId_matchId": {
-                                    "memberId": member_id,
-                                    "matchId": match_id,
-                                }},
-                                data={
-                                    "create": {
-                                        "member": {"connect": {"id": member_id}},
-                                        "match":  {"connect": {"id": match_id}},
-                                        **stats_row,
-                                    },
-                                    "update": {**stats_row},
-                                },
-                            )
-                            logger.info(
-                                f"Persisted live stats: member={member_id} "
-                                f"dist={stats_row['totalDistance']}m "
-                                f"maxSpd={stats_row['maxSpeed']}km/h"
-                            )
-                    except Exception as persist_exc:
-                        logger.warning(f"Failed to persist live pipeline stats: {persist_exc}")
+                notice = await LocalCVRunner._run_pipeline(db, match_row, job_id, config, source_type)
             else:
-                # VOD / UPLOAD: existing sequential orchestrator is fine.
+                # Explicit opt-in to the old sequential stages.
                 orchestrator = PipelineOrchestrator(match_id, job_id, config)
                 await orchestrator.run(stages=stages, progress_callback=progress_callback)
 
@@ -192,6 +167,7 @@ class LocalCVRunner:
             # Publish completion event
             complete_msg = {
                 "type": "complete",
+                "notice": notice,
                 "match_id": match_id,
                 "frame_number": -1,
                 "ball": None,
@@ -221,7 +197,7 @@ class LocalCVRunner:
             # BUG-FIX: Also publish error event so frontend doesn't hang
             error_msg = {
                 "type": "error",
-                "message": f"CV pipeline failed: {exc}",
+                "message": f"The analysis failed: {exc}",
                 "match_id": match_id,
                 "frame_number": -1,
                 "ball": None,

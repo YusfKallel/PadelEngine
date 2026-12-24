@@ -126,6 +126,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
             await loop.run_in_executor(None, lambda: [
                 model_manager.get_model("tracknet_ball_detector"),
                 model_manager.get_model("person_detector"),
+                model_manager.get_model("court_keypoints_detector"),
             ])
             logging.getLogger("padelengine").info("✅ CV models pre-warmed (tracknet + yolo)")
         except Exception as e:
