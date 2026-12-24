@@ -393,6 +393,26 @@ class ShareMatchRequest(BaseModel):
     note: str | None = None
 
 
+class ScoreCorrection(BaseModel):
+    sets: list[dict[str, int]] = Field(default=[], max_length=3)
+    currentSet: dict[str, int] = {"t1": 0, "t2": 0}
+    p1: str = "0"
+    p2: str = "0"
+
+
+@router.post("/matches/{match_id}/live-score")
+async def correct_live_score(match_id: str, payload: ScoreCorrection, current_user: CurrentUser) -> dict:
+    """Replace the automatic score of a running match; counting goes on from it."""
+    from app.cv.live_pipeline import get_live_pipeline
+    pipeline = get_live_pipeline(match_id)
+    if pipeline is None or pipeline._analyzer is None:  # noqa: SLF001
+        raise HTTPException(status_code=409, detail="This match is not being analysed right now")
+    try:
+        return await pipeline.correct_score(payload.sets, payload.currentSet, payload.p1, payload.p2)
+    except (KeyError, ValueError) as exc:
+        raise HTTPException(status_code=422, detail="That is not a padel score") from exc
+
+
 @router.post("/matches/{match_id}/stop-live")
 async def stop_live_match(
     match_id: str, current_user: CurrentUser, db: DB, redis: Redis

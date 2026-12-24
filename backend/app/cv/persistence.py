@@ -98,8 +98,15 @@ async def _update_match(db: Any, match_id: str, summary: dict[str, Any]) -> None
         meta = {}
     meta["liveSummary"] = {
         **{k: summary[k] for k in ("frames_seen", "elapsed_sec", "rallies", "ball_visible_pct", "court_source")},
-        "events": [e for e in summary["events"] if e["type"] != "point_scored"][-400:],
+        "events": [e for e in summary["events"] if e["type"] in ("shot", "rally_end")][-400:],
         "players": {s: {k: v for k, v in p.items() if k != "positions"} for s, p in summary["players"].items()},
     }
+    score = summary.get("score") or {}
+    if score:
+        meta["autoScore"] = score
+        done = score.get("sets") or []
+        now = score.get("currentSet") or {}
+        if not meta.get("sets"):               # a score saved by hand wins
+            meta["sets"] = [*done, now] if now.get("t1") or now.get("t2") else done
     await db.match.update(where={"id": match_id}, data={
         "metadata": json.dumps(meta), "duration": max(1, round(summary["elapsed_sec"] / 60))})
