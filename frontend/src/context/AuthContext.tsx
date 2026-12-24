@@ -11,7 +11,7 @@ interface User {
 interface AuthContextType {
     user: User | null;
     token: string | null;
-    login: (token: string) => Promise<void>;
+    login: (token: string, refresh?: string) => Promise<void>;
     logout: (reason?: 'expired' | 'manual') => void;
     isAuthenticated: boolean;
     isLoading: boolean;
@@ -32,6 +32,27 @@ function decodeJwtPayload(token: string): Record<string, any> | null {
     try {
         const base64 = token.split('.')[1].replace(/-/g, '+').replace(/_/g, '/');
         return JSON.parse(atob(base64));
+    } catch {
+        return null;
+    }
+}
+
+// Kept in memory only: it renews the login while the app is open, so that a
+// long match is not interrupted when the one-hour token runs out.
+let refreshToken: string | null = null;
+
+async function renew(): Promise<string | null> {
+    if (!refreshToken) return null;
+    try {
+        const res = await fetch(`${API_URL}/auth/refresh`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ refresh_token: refreshToken }),
+        });
+        if (!res.ok) return null;
+        const d = await res.json();
+        refreshToken = d.refresh_token;
+        return d.access_token;
     } catch {
         return null;
     }
@@ -77,6 +98,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         try {
             localStorage.removeItem('token');
         } catch { }
+        refreshToken = null;
         setToken(null);
         setUser(null);
         if (reason === 'expired') setSessionExpired(true);
@@ -119,13 +141,21 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
                 }
             }
 
-            // Auto-logout 60s before expiry
-            const autoLogoutDelay = Math.max(0, remaining - 60_000);
-            if (autoLogoutDelay > 0 && mounted) {
-                timer = window.setTimeout(() => {
-                    if (mounted) logout('expired');
-                }, autoLogoutDelay);
-            }
+            // Renew the login 5 minutes before it runs out; log out only when
+            // that keeps failing.
+            const attempt = async () => {
+                const fresh = await renew();
+                if (!mounted) return;
+                if (fresh) {
+                    try { localStorage.setItem('token', fresh); } catch { }
+                    setToken(fresh);
+                } else if (msUntilExpiry(token) < 60_000) {
+                    logout('expired');
+                } else {
+                    timer = window.setTimeout(attempt, 30_000);
+                }
+            };
+            if (mounted) timer = window.setTimeout(attempt, Math.max(1000, remaining - 300_000));
         };
 
         validateToken();
@@ -136,7 +166,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         };
     }, [token, logout]);
 
-    const login = async (newToken: string) => {
+    const login = async (newToken: string, newRefresh?: string) => {
+        refreshToken = newRefresh ?? null;
         try {
             localStorage.setItem('token', newToken);
         } catch { }

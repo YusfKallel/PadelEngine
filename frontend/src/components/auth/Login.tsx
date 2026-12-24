@@ -35,7 +35,7 @@ const Login: React.FC = () => {
             }
 
             if (data.access_token) {
-                await login(data.access_token);
+                await login(data.access_token, data.refresh_token);
                 navigate(from, { replace: true });
             }
         } catch {
