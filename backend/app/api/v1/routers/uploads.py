@@ -236,12 +236,13 @@ async def extract_calibration_frame(url: str) -> dict:
                 break
 
     # ── 3. Absolute local path ────────────────────────────────────────────────
+    from app.cv.live_pipeline import LIVE_SCHEMES, open_capture
     if not video_path:
-        candidate = Path(url) if not url.startswith("rtmp") else None
+        candidate = Path(url) if not url.startswith(LIVE_SCHEMES) else None
         if candidate and candidate.is_absolute() and candidate.exists():
             video_path = str(candidate)
-        elif url.startswith(("rtmp://", "rtmps://")):
-            video_path = url  # OpenCV supports rtmp:// natively
+        elif url.startswith(LIVE_SCHEMES):
+            video_path = url
         else:
             video_path = url  # last resort — let OpenCV try
 
@@ -250,12 +251,23 @@ async def extract_calibration_frame(url: str) -> dict:
 
     # ── 4. Extract frame via OpenCV ───────────────────────────────────────────
     try:
-        cap = cv2.VideoCapture(video_path)
-        if not cap.isOpened():
-            return {"frame": None, "error": f"Cannot open video: {video_path}"}
+        def grab():
+            cap = open_capture(video_path)
+            try:
+                if not cap.isOpened():
+                    return None
+                ok = False
+                for _ in range(10 if video_path.startswith("camera:") else 1):   # webcams start dark
+                    ok, img = cap.read()
+                return (ok, img)
+            finally:
+                cap.release()
 
-        ret, frame = cap.read()
-        cap.release()
+        import asyncio
+        got = await asyncio.get_running_loop().run_in_executor(None, grab)
+        if got is None:
+            return {"frame": None, "error": f"Cannot open video: {video_path}"}
+        ret, frame = got
 
         if not ret:
             return {"frame": None, "error": "Cannot read frame from video"}

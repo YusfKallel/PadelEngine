@@ -264,7 +264,7 @@ export const createMatch = async (clubId: string, data: Partial<any>) => {
 
     // Determine video source type from the source URL
     const src = data.videoSource || '';
-    const videoSourceType = src.startsWith('rtmp') ? 'RTMP'
+    const videoSourceType = /^(rtmps?|rtsps?|camera):/.test(src) ? 'RTMP'
         : src.includes('youtube') || src.includes('youtu.be') ? 'YOUTUBE'
             : 'UPLOAD';
 

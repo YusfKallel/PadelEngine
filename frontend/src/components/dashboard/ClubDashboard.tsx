@@ -9,6 +9,8 @@ import { useAppData } from '../../context/AppDataContext';
 
 const CV_SERVER = 'http://localhost:8000/api/v1';
 
+const isLiveUrl = (u: string) => /^((rtmps?|rtsps?):\/\/.+|camera:\d+)$/.test(u.trim());
+
 function isValidYoutubeUrl(url: string): boolean {
   return /^(https?:\/\/)?(www\.)?(youtube\.com\/watch\?v=|youtu\.be\/)[\w-]{11}/.test(url);
 }
@@ -79,7 +81,7 @@ const ClubDashboard: React.FC = () => {
   }, [club?.id]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const hasDetails = !!(matchTitle.trim());
-  const hasSource = !!(videoFile || (youtubeUrl && youtubeValid) || rtmpUrl.startsWith('rtmp'));
+  const hasSource = !!(videoFile || (youtubeUrl && youtubeValid) || isLiveUrl(rtmpUrl));
   const uploadReady = hasSource && (youtubeUrl ? true : rtmpUrl ? true : uploadState === 'done');
   const canStartMatch = hasDetails && uploadReady && p1 && p2 && p3 && p4;
 
@@ -444,19 +446,19 @@ const ClubDashboard: React.FC = () => {
             {/* RTMP Live Stream input */}
             <div className="bg-[#161616] border border-[#525252] p-5 space-y-3">
               <label className="text-xs font-semibold text-[#8d8d8d] uppercase tracking-wider flex items-center gap-2">
-                <Radio className="w-3.5 h-3.5 text-red-400" /> RTMP Live Stream
+                <Radio className="w-3.5 h-3.5 text-red-400" /> Live match: camera or stream
               </label>
-              <p className="text-[10px] text-[#525252]">Connect a live encoder (OBS, camera) for real-time CV analysis</p>
+              <p className="text-[10px] text-[#525252]">IP camera: rtsp://…  ·  stream server: rtmp://…  ·  webcam on this PC: camera:0</p>
               <input
                 type="text"
                 value={rtmpUrl}
                 onChange={e => handleRtmpChange(e.target.value)}
-                placeholder="rtmp://your-server/live/stream-key"
+                placeholder="rtsp://user:password@192.168.1.20/stream1"
                 className={`w-full bg-[#262626] border focus:outline-none text-white p-2.5 text-sm font-mono transition-colors ${
-                  rtmpUrl.startsWith('rtmp') ? 'border-red-500/50' : 'border-[#393939] focus:border-red-500'
+                  isLiveUrl(rtmpUrl) ? 'border-red-500/50' : 'border-[#393939] focus:border-red-500'
                 }`}
               />
-              {rtmpUrl.startsWith('rtmp') && (
+              {isLiveUrl(rtmpUrl) && (
                 <p className="text-[10px] text-red-400 flex items-center gap-1">
                   <span className="w-1.5 h-1.5 rounded-full bg-red-500 animate-pulse inline-block" />
                   Live — calibration frame captured from stream on start
