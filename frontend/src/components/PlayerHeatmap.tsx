@@ -2,7 +2,7 @@ import React, { useRef, useEffect } from 'react';
 
 interface Props {
   positions: [number, number][];
-  // percent-of-frame coords: x ∈ [0,100], y ∈ [0,100]
+  // percent of the court: x across (0-100), y along (0 = far end, 100 = near end)
 }
 
 function heatToRgb(t: number): [number, number, number] {
@@ -29,7 +29,7 @@ function heatToRgb(t: number): [number, number, number] {
 }
 
 const CANVAS_W = 200;  // internal canvas resolution (wide enough for smooth render)
-const CANVAS_H = 300;
+const CANVAS_H = 400;  // court is 10 m x 20 m
 
 export default function PlayerHeatmap({ positions }: Props) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -53,7 +53,7 @@ export default function PlayerHeatmap({ positions }: Props) {
     const SIGMA  = RADIUS / 2.5;
 
     for (const [px, py] of positions) {
-      // px ∈ [0,100], py ∈ [0,100] percent-of-frame → map to canvas
+      // px ∈ [0,100], py ∈ [0,100] percent of the court → map to canvas
       const cx = (px / 100) * W;
       const cy = (py / 100) * H;
 
@@ -98,10 +98,10 @@ export default function PlayerHeatmap({ positions }: Props) {
         {/* outer boundary */}
         <rect x="1" y="1" width={CANVAS_W-2} height={CANVAS_H-2} fill="none" stroke="#1a3a1a" strokeWidth="1.5" />
         {/* service lines */}
-        <line x1="0" y1={CANVAS_H*0.375} x2={CANVAS_W} y2={CANVAS_H*0.375} stroke="#1a3a1a" strokeWidth="0.8" />
-        <line x1="0" y1={CANVAS_H*0.625} x2={CANVAS_W} y2={CANVAS_H*0.625} stroke="#1a3a1a" strokeWidth="0.8" />
+        <line x1="0" y1={CANVAS_H*0.1525} x2={CANVAS_W} y2={CANVAS_H*0.1525} stroke="#1a3a1a" strokeWidth="0.8" />
+        <line x1="0" y1={CANVAS_H*0.8475} x2={CANVAS_W} y2={CANVAS_H*0.8475} stroke="#1a3a1a" strokeWidth="0.8" />
         {/* centre T */}
-        <line x1={CANVAS_W/2} y1={CANVAS_H*0.375} x2={CANVAS_W/2} y2={CANVAS_H*0.625} stroke="#1a3a1a" strokeWidth="0.8" />
+        <line x1={CANVAS_W/2} y1={CANVAS_H*0.1525} x2={CANVAS_W/2} y2={CANVAS_H*0.8475} stroke="#1a3a1a" strokeWidth="0.8" />
         {/* net */}
         <line x1="0" y1={CANVAS_H/2} x2={CANVAS_W} y2={CANVAS_H/2} stroke="#2a5a2a" strokeWidth="1.2" strokeDasharray="4,3" />
       </svg>
