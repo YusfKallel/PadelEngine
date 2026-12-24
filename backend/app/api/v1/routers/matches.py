@@ -11,8 +11,10 @@ from pydantic import BaseModel, Field
 
 from app.core.config import get_settings
 from app.core.dependencies import CurrentUser, DB, Redis
+from app.core.logging import get_logger
 
 settings = get_settings()
+log = get_logger(__name__)
 router = APIRouter()
 
 
@@ -401,7 +403,6 @@ async def stop_live_match(
     pipeline is running — it will also finalize the match status and clean
     any stale job record.
     """
-    import json as _json
     from datetime import datetime as _dt, timezone as _tz
 
     match = await db.match.find_unique(where={"id": match_id})
@@ -411,84 +412,31 @@ async def stop_live_match(
     # Stop in-process LiveCVPipeline if one exists (best-effort)
     summary: dict = {}
     try:
-        from app.cv.live_pipeline import get_live_pipeline, unregister
+        from app.cv.live_pipeline import get_live_pipeline
         pipeline = get_live_pipeline(match_id)
         if pipeline is not None:
             summary = await pipeline.stop()
-            unregister(match_id)
+            # The runner that owns the pipeline saves the results; give it a
+            # moment so that the page opened next shows them.
+            import asyncio
+            for _ in range(100):
+                if get_live_pipeline(match_id) is None:
+                    break
+                await asyncio.sleep(0.1)
+        else:
+            from app.cv.live_pipeline import stop_key
+            await redis.set(stop_key(match_id), 1, ttl=60)      # maybe in a worker process
     except Exception as exc:  # noqa: BLE001
         # Don't block the stop flow on pipeline-shutdown failures
         summary = {"error": str(exc)}
 
-    # Persist final status + merge summary into Match.metadata for later report
-    existing_meta: dict = {}
-    raw = dict(match).get("metadata", "{}")
-    if isinstance(raw, str):
-        try: existing_meta = _json.loads(raw)
-        except Exception: existing_meta = {}
-    elif isinstance(raw, dict):
-        existing_meta = raw
-
-    if summary:
-        existing_meta["liveSummary"] = {
-            "frames_seen" : summary.get("frames_seen", 0),
-            "elapsed_sec" : summary.get("elapsed_sec", 0),
-            "players"     : summary.get("players", {}),
-            "events"      : summary.get("events", [])[-100:],
-        }
-
     await db.match.update(
         where={"id": match_id},
-        data={
-            "status"  : "COMPLETED",
-            "endedAt" : _dt.now(_tz.utc),
-            "metadata": _json.dumps(existing_meta),
-        },
+        data={"status": "COMPLETED", "endedAt": _dt.now(_tz.utc)},
     )
-
-    # Write PlayerStatistics rows for each tracked player that we could resolve
-    # to a member_id via the persisted playerMapping.
-    # FIX-B10: Prisma compound key follows the field order in @@unique —
-    # schema declares `@@unique([memberId, matchId])` so the generated key is
-    # `memberId_matchId`, NOT `matchId_memberId`. The old key silently threw
-    # at runtime and the broad `except Exception: continue` swallowed it, so
-    # no stats rows were ever written. Same fix: the schema field is
-    # `shotsHit` (not `shots`) — writing `shots` raised a PrismaValidationError
-    # that also got eaten. Both combined made /stop-live a no-op for stats.
-    stats_written = 0
-    player_map: dict[str, str] = existing_meta.get("playerMapping", {}) or {}
-    for slot_key, pdata in (summary.get("players") or {}).items():
-        # Try both "p{tid}" (1-indexed YOLO) and "p{tid-1}" (0-indexed frontend)
-        member_id = (
-            pdata.get("member_id")
-            or player_map.get(f"p{slot_key}")
-            or player_map.get(f"p{max(0, int(slot_key) - 1)}" if str(slot_key).isdigit() else "")
-        )
-        if not member_id:
-            continue
-        try:
-            await db.playerstatistics.upsert(
-                where={"memberId_matchId": {"memberId": member_id, "matchId": match_id}},
-                data={
-                    "create": {
-                        "matchId"       : match_id,
-                        "memberId"      : member_id,
-                        "totalDistance" : float(pdata.get("distance_m") or 0),
-                        "maxSpeed"      : float(pdata.get("max_speed_kmh") or 0),
-                        "shotsHit"      : int(pdata.get("shots") or 0),
-                    },
-                    "update": {
-                        "totalDistance" : float(pdata.get("distance_m") or 0),
-                        "maxSpeed"      : float(pdata.get("max_speed_kmh") or 0),
-                        "shotsHit"      : int(pdata.get("shots") or 0),
-                    },
-                },
-            )
-            stats_written += 1
-        except Exception as exc:
-            # Log so silent failures can't recur
-            log.warning(f"stop-live: stats upsert failed for member={member_id}: {exc}")
-            continue
+    stats_written = sum(1 for p in (summary.get("players") or {}).values() if p.get("member_id"))
+    for p in (summary.get("players") or {}).values():
+        p.pop("positions", None)
 
     await redis.publish(
         f"match:{match_id}:events",
@@ -500,6 +448,25 @@ async def stop_live_match(
         "stats_written": stats_written,
         "summary": summary,
     }
+
+
+def _member_name(match: Any, member_id: str | None) -> str | None:
+    for mp in getattr(match, "players", None) or []:
+        if member_id and mp.memberId == member_id and mp.member:
+            return mp.member.name
+    return None
+
+
+def _report_events(live_summary: dict, names: dict[str, str]) -> list[dict]:
+    """Shots in the shape the report template prints: time, type, player."""
+    rows = []
+    for e in live_summary.get("events") or []:
+        if e.get("type") == "shot":
+            t = int(e.get("video_time", 0))
+            slot = e.get("player_id")
+            rows.append({"t": f"{t // 60}:{t % 60:02d}", "type": e.get("shot_type", "shot"),
+                         "player": names.get(f"p{slot}", f"Player {slot + 1}" if slot is not None else "—")})
+    return rows
 
 
 @router.post("/matches/{match_id}/share-report")
@@ -560,9 +527,7 @@ async def share_match_report(
             None,
         )
         players_view.append({
-            "name"         : getattr(member, "fullName", None) or
-                             f"{getattr(member,'firstName','')} {getattr(member,'lastName','')}".strip() or
-                             getattr(member, "email", "—"),
+            "name"         : getattr(member, "name", None) or getattr(member, "email", "—"),
             "team"         : team_map.get(mid, mp.teamNumber),
             "distance_m"   : (stats_row.totalDistance if stats_row else 0) or
                              live_pdata.get("distance_m", 0),
@@ -587,17 +552,20 @@ async def share_match_report(
                    "whose players have emails on file.",
         )
 
+    names = {f"p{slot}": pv for slot, pv in ((s, _member_name(match, p.get("member_id")))
+                                            for s, p in (live_summary.get("players") or {}).items()) if pv}
+
     # ── Render + send ────────────────────────────────────────────────────────
     match_view = {
         "title"       : match.title,
         "date"        : match.scheduledAt.strftime("%Y-%m-%d") if match.scheduledAt else None,
         "location"    : (match.court.name if getattr(match, "court", None) else None) or meta.get("location"),
-        "duration"    : match.duration or live_summary.get("elapsed_sec"),
+        "duration_sec": live_summary.get("elapsed_sec") or (match.duration or 0) * 60,
     }
     html  = render_match_report_html(
         match=match_view,
         players=players_view,
-        events=live_summary.get("events"),
+        events=_report_events(live_summary, names),
         score={"scoreTeam1": getattr(match, "scoreTeam1", 0),
                "scoreTeam2": getattr(match, "scoreTeam2", 0)},
     )
@@ -640,7 +608,8 @@ async def get_match_report_html(match_id: str, current_user: CurrentUser, db: DB
     from fastapi.responses import HTMLResponse
     # Delegate to the same builder as share-report but without sending email.
     fake_req = ShareMatchRequest(recipients=[], include_members=False)
-    match = await db.match.find_unique(where={"id": match_id})
+    match = await db.match.find_unique(
+        where={"id": match_id}, include={"players": {"include": {"member": True}}})
     if not match:
         raise HTTPException(status_code=404, detail="Match not found")
     # Temporarily patch send to bypass mail; easier to just reuse the view builder.
@@ -653,9 +622,11 @@ async def get_match_report_html(match_id: str, current_user: CurrentUser, db: DB
         except Exception: meta = {}
     live_summary = meta.get("liveSummary", {})
     players_view: list[dict] = []
+    names: dict[str, str] = {}
     for slot_key, p in (live_summary.get("players") or {}).items():
         players_view.append({
-            "name"         : p.get("member_id") or f"Player {slot_key}",
+            "name"         : names.setdefault(f"p{slot_key}", _member_name(match, p.get("member_id"))
+                                              or f"Player {int(slot_key) + 1}"),
             "team"         : 1 if int(slot_key) < 2 else 2 if str(slot_key).isdigit() else 1,
             "distance_m"   : p.get("distance_m", 0),
             "max_speed_kmh": p.get("max_speed_kmh", 0),
@@ -663,8 +634,8 @@ async def get_match_report_html(match_id: str, current_user: CurrentUser, db: DB
         })
     html = render_match_report_html(
         match={"title": match.title, "date": match.scheduledAt.strftime("%Y-%m-%d") if match.scheduledAt else None,
-               "duration": match.duration or live_summary.get("elapsed_sec")},
+               "duration_sec": live_summary.get("elapsed_sec") or (match.duration or 0) * 60},
         players=players_view,
-        events=live_summary.get("events"),
+        events=_report_events(live_summary, names),
     )
     return HTMLResponse(content=html)

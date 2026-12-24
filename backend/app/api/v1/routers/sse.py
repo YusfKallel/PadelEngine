@@ -206,6 +206,8 @@ async def _stream_from_redis(
                     "type"        : "frame",
                     "frame_number": fno,
                     "timestamp"   : data.get("timestamp", 0),
+                    "video_time"  : data.get("video_time"),
+                    "fps"         : data.get("fps"),
                     "ball"        : data.get("ball"),
                     "players"     : data.get("players") or [],
                     "events"      : data.get("events") or [],
@@ -311,7 +313,7 @@ async def _stream_from_redis(
                 if msg_type == "complete":
                     for frame in _flush_stale():
                         yield f"data: {json.dumps(frame)}\n\n"
-                    yield f"data: {json.dumps({'type': 'complete', 'match_id': match_id})}\n\n"
+                    yield f"data: {json.dumps({'type': 'complete', 'match_id': match_id, 'notice': data.get('notice')})}\n\n"
                     logger.info(f"SSE: pipeline complete for {match_id}")
                     break
                 if msg_type == "error":
