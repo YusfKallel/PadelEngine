@@ -7,7 +7,7 @@ from pydantic import BaseModel
 from app.core.dependencies import CurrentUser, DB, SuperAdmin
 from app.core.config import get_settings
 from app.core.logging import get_logger
-from app.workers.celery_app import CELERY_AVAILABLE
+from app.workers.celery_app import is_celery_available
 router = APIRouter()
 settings = get_settings()
 log = get_logger(__name__)
@@ -34,8 +34,8 @@ async def trigger_cv_pipeline(
     """
     Trigger CV pipeline processing for a match.
 
-    In production, requires Celery/RabbitMQ for distributed processing.
-    In development, falls back to local background task execution.
+    Uses a Celery CV worker when one is running, otherwise analyses in this
+    process.
     """
     # current_user may be a Pydantic model OR a plain dict — use getattr+dict fallback
     _user_email = (
@@ -52,11 +52,16 @@ async def trigger_cv_pipeline(
     existing_job = await db.cvprocessingjob.find_first(
         where={"matchId": payload.match_id, "status": {"in": ["QUEUED", "RUNNING"]}}
     )
+    if existing_job and await _is_abandoned(existing_job):
+        log.warning(f"/cv/process-match: job {existing_job.id} was left behind by a restart; starting over")
+        existing_job = None
     if existing_job:
         log.warning(f"/cv/process-match: match {payload.match_id} already has active job {existing_job.id} status={existing_job.status}")
         raise HTTPException(status_code=409, detail="A processing job is already active for this match")
 
     import json as _json
+    # one job row per match (matchId is unique): analysing again replaces it
+    await db.cvprocessingjob.delete_many(where={"matchId": payload.match_id})
     job = await db.cvprocessingjob.create(
         data={
             "matchId": payload.match_id,
@@ -66,9 +71,8 @@ async def trigger_cv_pipeline(
         }
     )
 
-    is_production = settings.APP_ENV == "production"
-    
-    if CELERY_AVAILABLE:
+    import asyncio
+    if await asyncio.get_running_loop().run_in_executor(None, is_celery_available):
         # Use Celery for distributed processing
         from app.workers.tasks import process_cv_pipeline
         task = process_cv_pipeline.delay(
@@ -91,15 +95,6 @@ async def trigger_cv_pipeline(
             "mode": "celery",
         }
     else:
-        # In production, fail hard if Celery is not available
-        if is_production:
-            log.error("PRODUCTION: Celery not available for CV processing")
-            raise HTTPException(
-                status_code=503,
-                detail="CV processing unavailable - Celery/RabbitMQ not connected. Please contact administrator."
-            )
-        
-        # Development: Fallback to local processing
         from app.cv.local_runner import LocalCVRunner
 
         # FastAPI BackgroundTasks natively supports async callables — pass the
@@ -120,8 +115,17 @@ async def trigger_cv_pipeline(
             "job_id": job.id,
             "status": "queued_locally",
             "mode": "local",
-            "warning": "Development mode: Celery not available - using local background processing",
         }
+
+
+async def _is_abandoned(job) -> bool:
+    """An unfinished job nobody is working on: the app was closed meanwhile."""
+    from datetime import datetime, timezone
+    from app.cv.live_pipeline import get_live_pipeline
+    if get_live_pipeline(job.matchId) is not None:
+        return False
+    # a running analysis touches its row every 5 seconds
+    return (datetime.now(timezone.utc) - job.updatedAt).total_seconds() > 60
 
 
 @router.get("/jobs/{job_id}/status")
@@ -149,8 +153,13 @@ async def cancel_cv_job(job_id: str, current_user: CurrentUser, db: DB) -> dict:
     if not job:
         raise HTTPException(status_code=404, detail="Job not found")
     
-    # Canceling an executing BackgroundTask mid-flight is tricky in FastAPI
-    # For now, we update the DB so the runner can abort if it checks
+    from app.core.redis_client import redis_manager
+    from app.cv.live_pipeline import get_live_pipeline, stop_key
+    pipeline = get_live_pipeline(job.matchId)
+    if pipeline is not None:
+        await pipeline.stop()
+    else:
+        await redis_manager.set(stop_key(job.matchId), 1, ttl=60)    # running in a worker
     await db.cvprocessingjob.update(where={"id": job_id}, data={"status": "CANCELLED"})
     return {"job_id": job_id, "status": "cancelled"}
 
@@ -174,5 +183,8 @@ async def get_ball_model_status(current_user: CurrentUser) -> dict:
 async def hot_reload_model(payload: ModelUpdateRequest, admin: SuperAdmin) -> dict:
     """Download and hot-reload a CV model without restarting the worker."""
     from app.cv.models.model_manager import model_manager
-    await model_manager.reload_model(payload.model_name, payload.weights_url)
+    try:
+        await model_manager.reload_model(payload.model_name, payload.weights_url)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     return {"status": "reloaded", "model": payload.model_name}

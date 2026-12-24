@@ -28,84 +28,21 @@ def process_cv_pipeline(
     """
     Celery task for processing CV pipeline.
     
-    This task runs the 9-stage CV pipeline asynchronously and reports progress.
+    Runs the match analysis and reports progress.
     """
     try:
-        # Run async pipeline in event loop
-        from app.cv.pipeline_orchestrator import PipelineOrchestrator
+        # Exactly the same engine as local mode. It records failures in the job
+        # row itself, so there is nothing to retry here.
         from app.core.database import db_client
-        
-        async def _run_pipeline():
-            await db_client.connect()
-            db = db_client.client
-            
-            # Update job status to RUNNING
-            await db.cvprocessingjob.update(
-                where={"id": job_id},
-                data={"status": "RUNNING", "startedAt": datetime.now(UTC)},
-            )
-            
-            orchestrator = PipelineOrchestrator(match_id, job_id, config or {})
-            
-            async def progress_callback(stage: str, pct: float, result: Any) -> None:
-                await db.cvprocessingjob.update(
-                    where={"id": job_id},
-                    data={
-                        "currentStage": stage,
-                        "progressPercentage": pct,
-                    },
-                )
-                # Publish progress to Redis for WebSocket subscribers
-                from app.core.redis_client import redis_manager
-                await redis_manager.connect()
-                await redis_manager.publish(
-                    f"match:{match_id}:stats",
-                    {"type": "cv_progress", "stage": stage, "progress": pct},
-                )
-            
+        from app.cv.local_runner import LocalCVRunner
+
+        async def _run_pipeline() -> dict[str, Any]:
             try:
-                pipeline_result = await orchestrator.run(
-                    stages=stages,
-                    progress_callback=progress_callback,
-                )
-                
-                # Mark job as completed
-                await db.cvprocessingjob.update(
-                    where={"id": job_id},
-                    data={
-                        "status": "COMPLETED",
-                        "progressPercentage": 100.0,
-                        "completedAt": datetime.now(UTC),
-                    },
-                )
-                await db.match.update(
-                    where={"id": match_id},
-                    data={"status": "COMPLETED"},
-                )
-                
-                # Publish completion event
-                from app.core.redis_client import redis_manager
-                await redis_manager.publish(
-                    f"match:{match_id}:stats",
-                    {"type": "cv_completed", "match_id": match_id},
-                )
-                
-                return {"status": "completed", "match_id": match_id, **pipeline_result}
-                
-            except Exception as e:
-                logger.error(f"CV pipeline failed: match={match_id}, error={e}")
-                await db.cvprocessingjob.update(
-                    where={"id": job_id},
-                    data={
-                        "status": "FAILED",
-                        "errorMessage": str(e),
-                        "completedAt": datetime.now(UTC),
-                    },
-                )
-                raise
+                await LocalCVRunner.process_match(match_id, job_id, stages, config or {})
+                return {"match_id": match_id, "job_id": job_id}
             finally:
                 await db_client.disconnect()
-        
+
         return asyncio.run(_run_pipeline())
         
     except Exception as exc:

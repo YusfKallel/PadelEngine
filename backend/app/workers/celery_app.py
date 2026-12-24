@@ -93,18 +93,22 @@ class FallbackWorker:
 fallback_worker = FallbackWorker()
 
 
-def is_celery_available() -> bool:
-    """Check if Celery broker is reachable."""
+def is_celery_available(queue: str = "cv_pipeline") -> bool:
+    """True when a worker is actually listening on ``queue``.
+
+    A reachable broker is not enough: without a worker the job would sit in the
+    queue forever. (The old check also could never succeed inside the API
+    server, because it started an event loop within a running one.)
+    Blocking for up to ~2 s; call it from a thread in async code.
+    """
     try:
-        import redis.asyncio as aioredis
-        import asyncio
-        loop = asyncio.get_event_loop()
-        client = aioredis.from_url(CELERY_RESULT_BACKEND, socket_connect_timeout=2)
-        loop.run_until_complete(client.ping())
-        loop.run_until_complete(client.aclose())
-        return True
-    except Exception:
+        with celery_app.connection_for_read(connect_timeout=1) as conn:
+            conn.ensure_connection(max_retries=0, timeout=1)
+        queues = celery_app.control.inspect(timeout=1.0).active_queues() or {}
+        return any(q.get("name") == queue for qs in queues.values() for q in qs)
+    except Exception:  # noqa: BLE001
         return False
 
 
-CELERY_AVAILABLE = is_celery_available()
+# Kept for importers; the answer can change at run time, so prefer the function.
+CELERY_AVAILABLE = False
