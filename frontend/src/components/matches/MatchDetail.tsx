@@ -4,6 +4,14 @@ import { ArrowLeft, Clock, Activity, BarChart2, Trophy, Sparkles, Loader2, Alert
 import { useAppData } from '../../context/AppDataContext';
 import { generateMatchAiInsights, type MatchAiInsightsResponse } from '../../api/padelApi';
 
+/** The coach answers in simple Markdown: headings, bullets and bold. */
+const renderReport = (text: string) => text.split('\n').map((line, i) => {
+    const bold = (t: string) => t.split(/\*\*(.+?)\*\*/g).map((part, k) => k % 2 ? <strong key={k} className="text-white">{part}</strong> : part);
+    if (/^#{1,4}\s/.test(line)) return <h5 key={i} className="mt-3 mb-1 text-sm font-semibold text-white">{bold(line.replace(/^#+\s*/, ''))}</h5>;
+    if (/^\s*([-*]|\d+\.)\s/.test(line)) return <div key={i} className="pl-3 py-0.5">• {bold(line.replace(/^\s*([-*]|\d+\.)\s+/, ''))}</div>;
+    return line.trim() ? <p key={i} className="py-0.5">{bold(line)}</p> : null;
+});
+
 const StatCompare = ({ label, v1, v2, unit='' }: { label: string; v1: number; v2: number; unit?: string }) => {
     const max=Math.max(v1,v2,1); const p1=(v1/max)*100; const p2=(v2/max)*100; const win1=v1>=v2;
     return (
@@ -63,8 +71,9 @@ export default function MatchDetail() {
     }, { shots:0, speed:0, distance:0, groundstrokes:0, lobs:0, smashes:0 });
 
     const ts1 = teamStats(team1); const ts2 = teamStats(team2);
-    const firstTs = shotLog.length>0 ? shotLog[0].ts : 0;
-    const timeline = shotLog.slice(0,20).map(s => ({ ts:Math.max(0,Math.round((s.ts-firstTs)/60000)), type:s.type==='lob'?'Lob (Globo)':s.type==='smash'?'Smash / Bandeja':'Groundstroke', player:s.player }));
+    const firstTs = shotLog.length>0 ? Math.min(...shotLog.map(s => s.ts)) : 0;
+    const base = firstTs > 1e11 ? firstTs : 0;   // old matches stored clock time, new ones video time
+    const timeline = shotLog.slice(0,20).map(s => ({ ts:Math.max(0,Math.floor((s.ts-base)/60000)), type:s.type==='lob'?'Lob (Globo)':s.type==='smash'||s.type==='bandeja'?'Smash / Bandeja':s.type==='volley'?'Volley':s.type==='serve'?'Serve':'Groundstroke', player:s.player }));
 
     const handleAnalyzeWithAi = async (e?: React.FormEvent) => {
         if (e) e.preventDefault();
@@ -83,7 +92,8 @@ export default function MatchDetail() {
             });
             setAiResult(res);
         } catch (err: any) {
-            setAiError(err?.message || 'Failed to generate AI insights. Check that the backend and Ollama are running.');
+            const detail = /"detail"\s*:\s*"([^"]+)"/.exec(err?.message || '')?.[1];
+            setAiError(detail || err?.message || 'The analysis failed. Check that the backend is running.');
         } finally {
             setAiLoading(false);
         }
@@ -141,7 +151,7 @@ export default function MatchDetail() {
                 <div className="flex justify-between text-xs font-bold mb-2"><span className="text-[#4589ff]">Team 1</span><span className="text-[#42be65]">Team 2</span></div>
                 <div className="space-y-4">
                     <StatCompare label="Total Shots" v1={ts1.shots} v2={ts2.shots}/>
-                    <StatCompare label="Max Ball Speed" v1={Math.round(ts1.speed*10)/10} v2={Math.round(ts2.speed*10)/10}/>
+                    <StatCompare label="Top Player Speed (km/h)" v1={Math.round(ts1.speed*10)/10} v2={Math.round(ts2.speed*10)/10}/>
                     <StatCompare label="Total Distance (m)" v1={ts1.distance} v2={ts2.distance}/>
                     <StatCompare label="Groundstrokes" v1={ts1.groundstrokes} v2={ts2.groundstrokes}/>
                     <StatCompare label="Lobs (Globos)" v1={ts1.lobs} v2={ts2.lobs}/>
@@ -161,7 +171,7 @@ export default function MatchDetail() {
                                     <div className="ml-auto text-right"><div className="text-lg font-black text-white">{s.shotCount||0}</div><div className="text-[9px] text-[#8d8d8d] uppercase tracking-wider">shots</div></div>
                                 </div>
                                 <div className="grid grid-cols-2 gap-4 text-xs">
-                                    <div><span className="text-[#8d8d8d]">Max Speed</span><br/><span className="font-bold text-white">{Math.round((s.maxSpeed||0)*3.6)} km/h</span></div>
+                                    <div><span className="text-[#8d8d8d]">Max Speed</span><br/><span className="font-bold text-white">{Math.round(s.maxSpeed||0)} km/h</span></div>
                                     <div><span className="text-[#8d8d8d]">Distance</span><br/><span className="font-bold text-white">{s.distance||0}m</span></div>
                                 </div>
                                 <ShotBar label="Groundstrokes" value={s.groundstrokes||0} total={s.shotCount||1} color="#24a148"/>
@@ -177,7 +187,7 @@ export default function MatchDetail() {
                 <div className="flex items-center justify-between gap-4 flex-wrap">
                     <div>
                         <h4 className="text-sm font-semibold text-[#8d8d8d] uppercase tracking-widest flex items-center gap-2">
-                            <Sparkles className="w-4 h-4 text-[#0f62fe]"/> AI Match Coach (Llama)
+                            <Sparkles className="w-4 h-4 text-[#0f62fe]"/> AI Match Coach
                         </h4>
                         <p className="text-xs text-[#6f6f6f] mt-1">
                             Analyzes match score, player stats, ball detection, court tracking, and shot events.
@@ -190,7 +200,7 @@ export default function MatchDetail() {
                         className="flex items-center gap-2 bg-[#0f62fe] hover:bg-[#0353e9] disabled:opacity-50 text-white text-xs font-semibold px-4 py-2.5 transition-colors"
                     >
                         {aiLoading ? <Loader2 className="w-4 h-4 animate-spin"/> : <Sparkles className="w-4 h-4"/>}
-                        {aiLoading ? 'Analyzing with Llama...' : 'Generate AI Insights'}
+                        {aiLoading ? 'Analysing, this can take a minute...' : 'Generate AI Insights'}
                     </button>
                 </div>
 
@@ -229,7 +239,8 @@ export default function MatchDetail() {
                             )}
                         </div>
                         <div className="text-sm text-[#e0e0e0] whitespace-pre-wrap leading-relaxed">
-                            {aiResult.insights}
+                            {aiResult.notice && <p className="mb-3 text-amber-300/90">{aiResult.notice}</p>}
+                            {renderReport(aiResult.insights)}
                         </div>
                     </div>
                 )}

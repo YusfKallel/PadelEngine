@@ -348,6 +348,7 @@ export interface MatchAiInsightsResponse {
     match_id: string;
     model: string;
     insights: string;
+    notice?: string | null;
     telemetry_summary?: {
         ball_frames: number;
         player_records: number;

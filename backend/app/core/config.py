@@ -57,7 +57,7 @@ class Settings(BaseSettings):
     COURT_KP_WEIGHTS: str = "../weights/court_keypoints_detection/best.pt"
     PLAYER_KP_WEIGHTS: str = "../weights/players_keypoints_detection/best.pt"
     INSIGHTFACE_MODEL: str = "buffalo_l"
-    BALL_DETECTION_CONFIDENCE: float = 0.4   # lowered from 0.5 for better recall
+    BALL_DETECTION_CONFIDENCE: float = 0.4   # old sequential stages only
     FACE_RECOGNITION_CONFIDENCE: float = 0.85
     CV_BATCH_SIZE: int = 4                   # reduced from 8 to prevent GPU spikes
     CV_MAX_FPS: int = 8                      # hard cap at 8fps for live analysis
@@ -82,7 +82,8 @@ class Settings(BaseSettings):
     # ── LLM / Ollama ─────────────────────────────────────────────────────────
     OLLAMA_BASE_URL: str = "http://localhost:11434"
     OLLAMA_MODEL: str = "llama3.2"
-    OLLAMA_TIMEOUT_SECONDS: float = 120.0
+    OLLAMA_TIMEOUT_SECONDS: float = 300.0    # a 3B model on a laptop CPU needs minutes
+    OLLAMA_NUM_CTX: int = 8192               # Ollama's own default silently cuts long prompts
 
     # ── Sentry ───────────────────────────────────────────────────────────────
     SENTRY_DSN: str = ""
