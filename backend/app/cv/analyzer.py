@@ -23,8 +23,8 @@ from loguru import logger
 from app.cv import court
 from app.cv.court import CourtView
 from app.cv.players import PlayerTracker, torso_colour
-from app.cv.rally import (Contact, PadelAutoScorer, RallyTracker, Sample,
-                          clean_ball, fill_gaps, find_contacts)
+from app.cv.rally import Contact, RallyTracker, Sample, clean_ball, fill_gaps, find_contacts
+from app.cv.scoring import ScoreKeeper, ServeFinder
 
 SEQ = 8                    # TrackNet looks at 8 consecutive frames at a time
 TN_W, TN_H = 512, 288
@@ -47,12 +47,17 @@ class Models:
 
 class MatchAnalyzer:
     def __init__(self, models: Models, calibration: list[dict] | None = None,
-                 golden_point: bool = False) -> None:
+                 golden_point: bool | None = None) -> None:
         self.m = models
         self.calibration = calibration if calibration and len(calibration) == 12 else None
         self.players = PlayerTracker()
-        self.scorer = PadelAutoScorer(golden_point)
-        self.rally = RallyTracker(self.scorer)
+        self.score = ScoreKeeper(golden_point)
+        self.serves = ServeFinder()
+        self.serve_count = 0
+        self.rally = RallyTracker()
+        self.person_every = 2              # players on every 2nd frame; raised when the computer is slow
+        self._shots: list[dict] = []       # recent hits, for the serve finder
+        self._score_t = -1e9               # samples up to here were searched for serves
         self.view: CourtView | None = None
         self.view_source = "none"
         self.scene = 0
@@ -112,9 +117,14 @@ class MatchAnalyzer:
         self._flush_window()
         last = self._track[-1].t if self._track else 0.0
         out = self._release(last, final=True)
-        for t, ev in self.rally.close(last):
+        tail = self.rally.close(last)
+        for t, ev in tail:
+            self._count(ev)
+        if self.score.settle(last + 1e6):
+            tail.append((last, self._score_event()))
+        for t, ev in tail:
             if out:
-                out[-1].events.append(ev)
+                out[-1].events.append({"video_time": round(t, 2), **ev})
         return out
 
     # ── scenes and the court ────────────────────────────────────────────────
@@ -253,7 +263,7 @@ class MatchAnalyzer:
     def _detect_players(self, samples: list[Sample], frames: list[np.ndarray]) -> None:
         """Every second frame, on a crop of the court: the network then sees the
         players larger and most spectators not at all."""
-        pick = [i for i in range(len(frames)) if (self._frame_i + i) % 2 == 0]
+        pick = [i for i in range(len(frames)) if (self._frame_i + i) % self.person_every == 0]
         self._frame_i += len(frames)
         if not pick:
             return
@@ -313,6 +323,7 @@ class MatchAnalyzer:
         if self.rally.shots and self._cut_between(self.rally.shots[-1]["t"], horizon):
             self._attach(self.rally.close(horizon, cut=True))
         self._attach(self.rally.tick(horizon))
+        self._follow_score(horizon)
 
         # 4. publish what nothing can change any more
         n = len(tr) if final else next((i for i, s in enumerate(tr) if s.t > now - HOLD - 0.6
@@ -326,8 +337,40 @@ class MatchAnalyzer:
         sc = {s.scene for s in self._track if a <= s.t <= b}
         return len(sc) > 1
 
+    # ── score ───────────────────────────────────────────────────────────────
+    def _score_event(self) -> dict[str, Any]:
+        return {"type": "score", "score": self.score.snapshot()}
+
+    def _count(self, ev: dict) -> None:
+        if ev["type"] in ("rally_end", "single_hit"):
+            self.score.rally(ev)
+
+    def _follow_score(self, until: float) -> None:
+        """Look for serves in everything that is settled up to ``until``."""
+        for s in [s for s in self._track if self._score_t < s.t <= until]:
+            self._score_t = s.t
+            now = [h for h in self._shots if h["t"] <= s.t]
+            self._shots = [h for h in self._shots if h["t"] > s.t - 3.0]
+            found = self.serves.push(s.t, s.scene, s.players, [h for h in now if h["t"] > s.t - 0.5],
+                                     max((h["t"] for h in now), default=self.serves_last))
+            self.serves_last = max((h["t"] for h in now), default=self.serves_last)
+            if self.serves.ready and self.rally.shots and self.rally.shots[-1]["t"] < s.t - 2.0:
+                self._attach(self.rally.close(s.t))      # they line up again: that rally is over
+            if found:
+                self.serve_count += 1
+                if self.score.serve(found):
+                    self._attach([(s.t, self._score_event())])
+                logger.debug(f"serve at {found.t:.1f}s near={found.near} right={found.right} team={found.team}")
+            elif self.score.settle(s.t):
+                self._attach([(s.t, self._score_event())])
+
+    serves_last = -1e9
+
     def _attach(self, events: list[tuple[float, dict]]) -> None:
         for t, ev in events:
+            self._count(ev)
+            if ev["type"] == "shot":
+                self._shots.append({"t": ev["t"], "player_id": ev["player_id"], "side": 1 if ev["y_m"] > 10 else -1})
             s = min(self._track, key=lambda s: abs(s.t - t), default=None)
             if s is None:
                 continue
@@ -341,7 +384,8 @@ class MatchAnalyzer:
         return {
             "players": self.players.summary(),
             "rallies": list(self.rally.rallies),
-            "score": self.scorer.snapshot(),
+            "score": self.score.snapshot(),
+            "serves": self.serve_count,
             "court_source": self.view_source,
             "camera_cuts": self.cuts,
             "frames": self.samples_total,
@@ -379,18 +423,22 @@ def _uncalibrated(dets: list[dict], w: int, h: int) -> dict[int, dict]:
     return out
 
 
-def _fill_players(tr: list[Sample], lo: int, hi: int) -> None:
-    """Players are detected on every second frame; put them on the others too."""
-    for i in range(max(1, lo), hi):
-        s = tr[i]
-        if s.players or not tr[i - 1].players or tr[i - 1].scene != s.scene:
+def _fill_players(tr: list[Sample], lo: int, hi: int, reach: int = 7) -> None:
+    """Players are detected on some of the frames only; put them on the others too."""
+    known = [i for i in range(max(0, lo - reach), min(len(tr), hi + reach))
+             if tr[i].players and not any(p.get("interp") for p in tr[i].players.values())]
+    for a, b in zip(known, known[1:]):
+        if b - a < 2 or b - a > reach or tr[a].scene != tr[b].scene:
             continue
-        nxt = tr[i + 1].players if i + 1 < len(tr) and tr[i + 1].scene == s.scene else {}
-        for k, p in tr[i - 1].players.items():
-            q = nxt.get(k)
-            if q is None or p.get("interp"):
+        for i in range(max(a + 1, lo), min(b, hi)):
+            s, f = tr[i], (i - a) / (b - a)
+            if s.players:
                 continue
-            mid = tuple((u + v) / 2 for u, v in zip(p["box"], q["box"]))
-            world = None if p["world"] is None or q["world"] is None else \
-                tuple((u + v) / 2 for u, v in zip(p["world"], q["world"]))
-            s.players[k] = {**p, "box": mid, "world": world, "interp": True}
+            for k, p in tr[a].players.items():
+                q = tr[b].players.get(k)
+                if q is None:
+                    continue
+                box = tuple(u + f * (v - u) for u, v in zip(p["box"], q["box"]))
+                world = None if p["world"] is None or q["world"] is None else \
+                    tuple(u + f * (v - u) for u, v in zip(p["world"], q["world"]))
+                s.players[k] = {**p, "box": box, "world": world, "interp": True}

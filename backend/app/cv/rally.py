@@ -250,12 +250,11 @@ def find_contacts(track: list[Sample], lo: int, hi: int) -> list[Contact]:
 
 
 class RallyTracker:
-    """Consumes contacts in time order; emits shot, rally and point events."""
+    """Consumes contacts in time order; emits shot and rally events."""
 
     SHOT_TIMEOUT = 4.0        # s without a hit = rally over
 
-    def __init__(self, scorer: PadelAutoScorer) -> None:
-        self.scorer = scorer
+    def __init__(self) -> None:
         self.contacts: deque[Contact] = deque()
         self.shots: list[dict] = []           # current rally
         self.rallies: list[dict] = []
@@ -347,9 +346,9 @@ class RallyTracker:
         return []
 
     def close(self, t: float, cut: bool = False) -> list[tuple[float, dict]]:
-        """End the rally. A point is awarded only when the picture shows who won
-        it: the ball bounced in the other half (hitter wins) or came down on the
-        hitter's own side (hitter loses). Otherwise nothing is invented."""
+        """End the rally and say who seems to have won it: the ball bounced in
+        the other half (hitter wins) or came down on the hitter's own side
+        (hitter loses). ``scoring.py`` decides what that means for the score."""
         if not self.shots:
             return []
         last, n = self.shots[-1], len(self.shots)
@@ -364,12 +363,12 @@ class RallyTracker:
         rally = {"start": self.shots[0]["t"], "end": last["t"], "shots": n,
                  "winner_team": winner, "reason": reason, "last_player": last["player_id"],
                  "cut": cut}
+        if n == 1:                            # a fault, an ace, or a stray hit
+            out.append((t, {"type": "single_hit", **{k: rally[k] for k in
+                            ("start", "end", "shots", "winner_team", "reason")}}))
         if n >= 2:
             self.rallies.append(rally)
             out.append((t, {"type": "rally_end", **{k: rally[k] for k in
                             ("start", "end", "shots", "winner_team", "reason")}}))
-        if winner:
-            out.append((t, {"type": "point_scored", "scoring_team": winner, "reason": reason,
-                            "player_id": last["player_id"], "score": self.scorer.award_point(winner)}))
         self.shots, self.after, self._last_side = [], [], None
         return out
