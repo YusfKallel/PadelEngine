@@ -1,202 +1,166 @@
-import React, { useState, useCallback, useEffect } from 'react';
-import { Plus, Minus, RotateCcw, Trophy } from 'lucide-react';
+import { useEffect, useState } from 'react';
+import { Trophy, Pencil, Check, X } from 'lucide-react';
 
 interface SetScore { t1: number; t2: number }
 
-/** A point the video analysis thinks was won. It can be wrong: walls, net cords
- *  and hidden bounces are hard to judge from one camera. */
-export interface PointHint { id: string; team: 1 | 2; reason?: string; time?: number }
+/** The score as counted by the analysis (backend/app/cv/scoring.py). */
+export interface AutoScore {
+  sets: SetScore[];
+  currentSet: SetScore;
+  p1: string;
+  p2: string;
+  tieBreak?: boolean;
+  matchOver?: boolean;
+  winnerTeam?: 1 | 2 | null;
+  serving?: 1 | 2;
+  confidence?: number;
+}
 
 interface Props {
   team1Name?: string;
   team2Name?: string;
-  hints?: PointHint[];
-  onHintDone?: (id: string) => void;
+  auto: AutoScore | null;
+  /** set while the match is being analysed: corrections go to the counter */
+  matchId: string | null;
+  onCorrected: (s: AutoScore) => void;
   onScoreChange?: (score: { sets: SetScore[]; currentGame: [string, string] }) => void;
 }
 
-// Standard padel scoring: 0 -> 15 -> 30 -> 40 -> Adv -> Game / Deuce handling
-const POINT_SEQUENCE = ['0', '15', '30', '40'];
+const START: AutoScore = { sets: [], currentSet: { t1: 0, t2: 0 }, p1: '0', p2: '0' };
+const POINTS = ['0', '15', '30', '40', 'Adv'];
+const API = (import.meta as any).env?.VITE_API_URL || 'http://localhost:8000/api/v1';
 
-function nextPoint(current: string, opp: string): { next: string; winGame: boolean; nextOpp: string } {
-  if (current === 'Adv') return { next: '0', winGame: true, nextOpp: '0' };
-  if (opp === 'Adv') return { next: '40', winGame: false, nextOpp: '40' };  // back to deuce
-  const idx = POINT_SEQUENCE.indexOf(current);
-  if (idx === 3 && opp === '40') return { next: 'Adv', winGame: false, nextOpp: '40' }; // Deuce → Adv
-  if (idx === 3) return { next: '0', winGame: true, nextOpp: '0' };  // Game (no deuce)
-  return { next: POINT_SEQUENCE[idx + 1], winGame: false, nextOpp: opp };
-}
+export default function ScoreManager({ team1Name = 'Team 1', team2Name = 'Team 2', auto, matchId, onCorrected, onScoreChange }: Props) {
+  const score = auto ?? START;
+  const [edit, setEdit] = useState<AutoScore | null>(null);
+  const [error, setError] = useState('');
 
-export default function ScoreManager({ team1Name = 'Team 1', team2Name = 'Team 2', hints = [], onHintDone, onScoreChange }: Props) {
-  const [sets, setSets] = useState<SetScore[]>([]);
-  const [currentSet, setCurrentSet] = useState<SetScore>({ t1: 0, t2: 0 });
-  const [p1, setP1] = useState('0');   // game points T1
-  const [p2, setP2] = useState('0');   // game points T2
-  const [matchOver, setMatchOver] = useState(false);
-  const [winner, setWinner] = useState('');
-
-  const setsWonT1 = sets.filter(s => s.t1 > s.t2).length;
-  const setsWonT2 = sets.filter(s => s.t2 > s.t1).length;
-
-  const checkSetWin = useCallback((t1Games: number, t2Games: number): 1 | 2 | null => {
-    if (t1Games >= 6 && t1Games - t2Games >= 2) return 1;
-    if (t2Games >= 6 && t2Games - t1Games >= 2) return 2;
-    if (t1Games === 7) return 1;  // Tiebreak
-    if (t2Games === 7) return 2;
-    return null;
-  }, []);
-
-  const awardGame = useCallback((team: 1 | 2) => {
-    if (matchOver) return;
-    setCurrentSet(prev => {
-      const newT1 = team === 1 ? prev.t1 + 1 : prev.t1;
-      const newT2 = team === 2 ? prev.t2 + 1 : prev.t2;
-      const setWinnerId = checkSetWin(newT1, newT2);
-      if (setWinnerId) {
-        const newSets = [...sets, { t1: newT1, t2: newT2 }];
-        setSets(newSets);
-        const w1 = newSets.filter(s => s.t1 > s.t2).length;
-        const w2 = newSets.filter(s => s.t2 > s.t1).length;
-        if (w1 === 2) { setMatchOver(true); setWinner(team1Name); }
-        else if (w2 === 2) { setMatchOver(true); setWinner(team2Name); }
-        return { t1: 0, t2: 0 };
-      }
-      return { t1: newT1, t2: newT2 };
-    });
-    setP1('0'); setP2('0');
-  }, [sets, matchOver, checkSetWin, team1Name, team2Name]);
-
-  const addPoint = useCallback((team: 1 | 2) => {
-    if (matchOver) return;
-    if (currentSet.t1 === 6 && currentSet.t2 === 6) {            // tie-break: 1, 2, 3 … to 7
-      const a = Number(p1) + (team === 1 ? 1 : 0), b = Number(p2) + (team === 2 ? 1 : 0);
-      if (Math.max(a, b) >= 7 && Math.abs(a - b) >= 2) awardGame(team);
-      else { setP1(String(a)); setP2(String(b)); }
-      return;
-    }
-    if (team === 1) {
-      const { next, winGame, nextOpp } = nextPoint(p1, p2);
-      if (winGame) { awardGame(1); }
-      else { setP1(next); setP2(nextOpp); }
-    } else {
-      const { next, winGame, nextOpp } = nextPoint(p2, p1);
-      if (winGame) { awardGame(2); }
-      else { setP2(next); setP1(nextOpp); }
-    }
-  }, [p1, p2, currentSet, matchOver, awardGame]);
-
-  // ── points suggested by the analysis ──
-  const [auto, setAuto] = useState(false);
-  const hint = hints[0];
   useEffect(() => {
-    if (auto && hint) { addPoint(hint.team); onHintDone?.(hint.id); }
-  }, [auto, hint, addPoint, onHintDone]);
-  useEffect(() => {
+    const cur = score.currentSet;
     onScoreChange?.({
-      sets: matchOver || (!currentSet.t1 && !currentSet.t2) ? sets : [...sets, currentSet],
-      currentGame: [p1, p2],
+      sets: score.matchOver || (!cur.t1 && !cur.t2) ? score.sets : [...score.sets, cur],
+      currentGame: [score.p1, score.p2],
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [sets, currentSet, p1, p2, matchOver]);
+  }, [auto]);
 
-  const resetMatch = () => {
-    setSets([]); setCurrentSet({ t1: 0, t2: 0 });
-    setP1('0'); setP2('0'); setMatchOver(false); setWinner('');
+  const save = async () => {
+    if (!edit) return;
+    setError('');
+    if (matchId) {
+      try {
+        const res = await fetch(`${API}/matches/${matchId}/live-score`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${localStorage.getItem('token') || ''}` },
+          body: JSON.stringify({ sets: edit.sets, currentSet: edit.currentSet, p1: edit.p1, p2: edit.p2 }),
+        });
+        if (!res.ok && res.status !== 409) throw new Error();
+        onCorrected(res.ok ? await res.json() : { ...edit, confidence: 1 });
+      } catch {
+        setError('Could not save the score. Try again.');
+        return;
+      }
+    } else {
+      onCorrected({ ...edit, confidence: 1 });
+    }
+    setEdit(null);
   };
+
+  const won = (t: 1 | 2) => score.sets.filter(s => (t === 1 ? s.t1 > s.t2 : s.t2 > s.t1)).length;
+  const tieBreak = (s: AutoScore) => s.currentSet.t1 === 6 && s.currentSet.t2 === 6;
+  const teams = [
+    { t: 1 as const, name: team1Name, game: score.currentSet.t1, pts: score.p1, color: '#4589ff' },
+    { t: 2 as const, name: team2Name, game: score.currentSet.t2, pts: score.p2, color: '#42be65' },
+  ];
+  const unsure = auto != null && (auto.confidence ?? 1) < 0.5;
+  const box = 'w-full bg-[#0d0d0d] border border-[#525252] text-white text-center text-sm py-1';
 
   return (
     <div className="w-full bg-[#161616] border border-[#525252] flex flex-col">
-      {/* Header */}
       <div className="flex items-center justify-between px-4 py-2.5 border-b border-[#393939]">
         <h3 className="text-xs font-semibold text-[#c6c6c6] tracking-widest uppercase flex items-center gap-2">
           <Trophy className="w-3.5 h-3.5 text-amber-400" /> Live Score
-          <label className="flex items-center gap-1 text-[9px] text-[#8d8d8d] normal-case tracking-normal cursor-pointer"
-            title="Count the points suggested by the analysis without asking">
-            <input type="checkbox" checked={auto} onChange={e => setAuto(e.target.checked)} /> auto
-          </label>
         </h3>
-        <button onClick={resetMatch} className="text-[#525252] hover:text-[#c6c6c6] transition-colors">
-          <RotateCcw className="w-3.5 h-3.5" />
+        <button onClick={() => { setError(''); setEdit(edit ? null : JSON.parse(JSON.stringify(score))); }}
+          aria-label="Correct the score" title="Correct the score" className="text-[#8d8d8d] hover:text-white">
+          {edit ? <X className="w-3.5 h-3.5" /> : <Pencil className="w-3.5 h-3.5" />}
         </button>
       </div>
 
-      {/* Match winner overlay */}
-      {matchOver && (
-        <div className="p-4 bg-emerald-900/40 border-b border-emerald-500/30 text-center">
-          <p className="text-emerald-400 font-bold text-sm tracking-wider">🏆 {winner} Wins!</p>
+      {score.matchOver && (
+        <div className="p-3 bg-emerald-900/40 border-b border-emerald-500/30 text-center text-emerald-400 font-bold text-sm">
+          {score.winnerTeam === 1 ? team1Name : team2Name} wins
         </div>
       )}
 
-      {hint && !auto && !matchOver && (
-        <div className="px-3 py-2 bg-[#0f62fe]/10 border-b border-[#0f62fe]/30 flex items-center gap-2 text-[11px] text-white">
-          <span className="flex-1">
-            Point {hint.team === 1 ? team1Name : team2Name}?
-            {hint.time != null && <span className="text-[#8d8d8d]"> {Math.floor(hint.time / 60)}:{String(Math.floor(hint.time % 60)).padStart(2, '0')}</span>}
-            {hints.length > 1 && <span className="text-[#8d8d8d]"> +{hints.length - 1}</span>}
-          </span>
-          <button onClick={() => { addPoint(hint.team); onHintDone?.(hint.id); }} className="px-2 py-0.5 bg-emerald-600 font-bold">Yes</button>
-          <button onClick={() => { addPoint(hint.team === 1 ? 2 : 1); onHintDone?.(hint.id); }} className="px-2 py-0.5 bg-[#393939]">Other team</button>
-          <button onClick={() => onHintDone?.(hint.id)} className="px-2 py-0.5 text-[#8d8d8d]">Skip</button>
-        </div>
-      )}
-
-      {/* Main scoreboard */}
-      <div className="grid grid-cols-2 divide-x divide-[#393939]">
-        {[{ name: team1Name, sets: setsWonT1, game: currentSet.t1, pts: p1, addPt: () => addPoint(1), color: '#0f62fe' },
-          { name: team2Name, sets: setsWonT2, game: currentSet.t2, pts: p2, addPt: () => addPoint(2), color: '#24a148' }
-        ].map((t, i) => (
-          <div key={i} className="p-4 flex flex-col items-center gap-1">
-            <p className="text-[10px] font-semibold text-[#8d8d8d] uppercase tracking-widest truncate max-w-full">{t.name}</p>
-            {/* Sets won */}
-            <div className="flex gap-1 my-1">
-              {Array.from({ length: 2 }).map((_, j) => (
-                <div key={j} className={`w-2 h-2 rounded-full ${j < t.sets ? '' : 'bg-[#393939]'}`}
-                  style={j < t.sets ? { background: t.color } : {}} />
-              ))}
-            </div>
-            {/* Game score (big) */}
-            <div className="text-5xl font-black text-white tabular-nums">{t.game}</div>
-            {/* Point indicator */}
-            <div className="text-lg font-bold tabular-nums" style={{ color: t.color }}>{t.pts}</div>
-            {/* +1 Point button */}
-            <button
-              onClick={t.addPt}
-              disabled={matchOver}
-              className="mt-2 flex items-center gap-1 px-4 py-1.5 text-[11px] font-bold text-white border transition-colors disabled:opacity-30"
-              style={{ borderColor: t.color, background: `${t.color}22` }}
-              onMouseEnter={e => !matchOver && (e.currentTarget.style.background = `${t.color}44`)}
-              onMouseLeave={e => (e.currentTarget.style.background = `${t.color}22`)}
-            >
-              <Plus className="w-3 h-3" /> Point
+      {edit ? (
+        <div className="p-3 space-y-2">
+          <div className="grid grid-cols-2 gap-3">
+            {([1, 2] as const).map(t => {
+              const k = t === 1 ? 't1' : 't2', p = t === 1 ? 'p1' : 'p2';
+              return (
+                <div key={t} className="space-y-1.5">
+                  <p className="text-[10px] text-[#8d8d8d] uppercase truncate">{t === 1 ? team1Name : team2Name}</p>
+                  {edit.sets.map((s, i) => (
+                    <label key={i} className="block text-[10px] text-[#8d8d8d]">Set {i + 1}
+                      <input type="number" min={0} max={7} value={s[k]} className={box}
+                        onChange={e => setEdit({ ...edit, sets: edit.sets.map((x, j) => (j === i ? { ...x, [k]: +e.target.value } : x)) })} />
+                    </label>
+                  ))}
+                  <label className="block text-[10px] text-[#8d8d8d]">Games
+                    <input type="number" min={0} max={6} value={edit.currentSet[k]} className={box}
+                      onChange={e => setEdit({ ...edit, p1: '0', p2: '0', currentSet: { ...edit.currentSet, [k]: Math.min(6, Math.max(0, +e.target.value)) } })} />
+                  </label>
+                  <label className="block text-[10px] text-[#8d8d8d]">Points
+                    {tieBreak(edit)
+                      ? <input type="number" min={0} value={edit[p]} className={box} onChange={e => setEdit({ ...edit, [p]: String(Math.max(0, +e.target.value)) })} />
+                      : <select value={edit[p]} className={box} onChange={e => setEdit({ ...edit, [p]: e.target.value })}>
+                          {POINTS.map(v => <option key={v}>{v}</option>)}
+                        </select>}
+                  </label>
+                </div>
+              );
+            })}
+          </div>
+          <div className="flex gap-2">
+            {edit.sets.length < 2 && <button className="flex-1 text-[11px] py-1.5 border border-[#525252] text-[#c6c6c6]"
+              onClick={() => setEdit({ ...edit, sets: [...edit.sets, { t1: 6, t2: 0 }], currentSet: { t1: 0, t2: 0 }, p1: '0', p2: '0' })}>Add set</button>}
+            {edit.sets.length > 0 && <button className="flex-1 text-[11px] py-1.5 border border-[#525252] text-[#c6c6c6]"
+              onClick={() => setEdit({ ...edit, sets: edit.sets.slice(0, -1) })}>Remove set</button>}
+            <button onClick={save} className="flex-1 text-[11px] py-1.5 bg-[#0f62fe] text-white font-bold flex items-center justify-center gap-1">
+              <Check className="w-3 h-3" /> Save
             </button>
           </div>
-        ))}
-      </div>
-
-      {/* Set history */}
-      {sets.length > 0 && (
-        <div className="border-t border-[#393939] px-4 py-3">
-          <p className="text-[10px] text-[#525252] uppercase tracking-wider mb-2">Set History</p>
-          <div className="space-y-1">
-            {sets.map((s, i) => (
-              <div key={i} className="flex items-center justify-between text-xs">
-                <span className="text-[#8d8d8d] font-mono">Set {i + 1}</span>
-                <div className="flex gap-4">
-                  <span className={`font-bold tabular-nums ${s.t1 > s.t2 ? 'text-[#4589ff]' : 'text-[#8d8d8d]'}`}>{s.t1}</span>
-                  <span className="text-[#393939]">—</span>
-                  <span className={`font-bold tabular-nums ${s.t2 > s.t1 ? 'text-[#42be65]' : 'text-[#8d8d8d]'}`}>{s.t2}</span>
-                </div>
+          {error && <p className="text-[11px] text-red-400">{error}</p>}
+        </div>
+      ) : (
+        <div className="grid grid-cols-2 divide-x divide-[#393939]">
+          {teams.map(x => (
+            <div key={x.t} className="p-4 flex flex-col items-center gap-1">
+              <p className="text-[10px] font-semibold text-[#8d8d8d] uppercase tracking-widest truncate max-w-full flex items-center gap-1">
+                {x.name}{auto && score.serving === x.t && !score.matchOver && <span title="Serving" className="w-1.5 h-1.5 rounded-full bg-[#d8ff3d] inline-block" />}
+              </p>
+              <div className="flex gap-1 my-1">
+                {[0, 1].map(j => (
+                  <div key={j} className={`w-2 h-2 rounded-full ${j < won(x.t) ? '' : 'bg-[#393939]'}`} style={j < won(x.t) ? { background: x.color } : {}} />
+                ))}
               </div>
-            ))}
-          </div>
+              <div className="text-5xl font-black text-white tabular-nums">{x.game}</div>
+              <div className="text-lg font-bold tabular-nums" style={{ color: x.color }}>{x.pts}</div>
+            </div>
+          ))}
         </div>
       )}
 
-      {/* Current set games */}
-      <div className="border-t border-[#393939] px-4 py-2 flex justify-between items-center">
-        <span className="text-[10px] text-[#525252] uppercase tracking-wider">Current Set Games</span>
-        <span className="font-mono text-sm text-white font-bold">{currentSet.t1} — {currentSet.t2}</span>
-      </div>
+      {score.sets.length > 0 && !edit && (
+        <div className="border-t border-[#393939] px-4 py-2 flex gap-3 justify-center text-xs font-mono text-[#c6c6c6]">
+          {score.sets.map((s, i) => <span key={i}>{s.t1}-{s.t2}</span>)}
+        </div>
+      )}
+      <p className="border-t border-[#393939] px-3 py-1.5 text-[10px] text-[#8d8d8d]">
+        {!auto ? 'Counted automatically. The first point appears at the next serve.'
+          : unsure ? 'Counted automatically, not certain right now.' : 'Counted automatically.'}
+      </p>
     </div>
   );
 }

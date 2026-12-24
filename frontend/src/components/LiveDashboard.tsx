@@ -22,7 +22,7 @@ import {
 } from "lucide-react";
 import CourtCalibration, { CalibrationStrip } from "./CourtCalibration";
 import type { CalibrationPoint } from "./CourtCalibration";
-import ScoreManager, { type PointHint } from "./ScoreManager";
+import ScoreManager, { type AutoScore } from "./ScoreManager";
 import PlayerPositioningStep from "./PlayerPositioningStep";
 import type { PositionMap } from "./PlayerPositioningStep";
 import PlayerHeatmap from "./PlayerHeatmap";
@@ -370,6 +370,18 @@ function renderTrackers(
 
 // ── Main component ────────────────────────────────────────────────────────────
 
+/** The live picture. It comes from the analysis, a few seconds behind the
+ *  camera, with players and ball already drawn in. Reconnects by itself. */
+function LiveView({ matchId, running }: { matchId: string; running: boolean }) {
+  const [n, setN] = useState(0);
+  const src = `${API_URL}/live-view/${matchId}?token=${encodeURIComponent(localStorage.getItem("token") || "")}&n=${n}`;
+  const ref = useRef<HTMLImageElement>(null);
+  const [frozen, setFrozen] = useState(false);
+  useEffect(() => { if (!running) setFrozen(true); }, [running]);
+  return <img ref={ref} src={src} alt="Live match" className="absolute inset-0 w-full h-full object-contain"
+    onError={() => { if (!frozen) setTimeout(() => setN(v => v + 1), 1500); }} />;
+}
+
 export default function LiveDashboard({ filename, youtubeUrl, rtmpUrl, players, videoFile, matchDetails, courtId, clubId: clubIdProp }: Props) {
   const navigate = useNavigate();
   const { addMatch, players: playerList, reloadMatch, patchMatch } = useAppData();
@@ -395,8 +407,8 @@ export default function LiveDashboard({ filename, youtubeUrl, rtmpUrl, players, 
   useEffect(() => { slotIdsRef.current = slotIds; }, [slotIds]);
   // Newest analysed frame number; playback waits for it when it catches up
   const analysedRef = useRef<number>(-1);
-  const waitingRef = useRef(false);
-  const [waiting, setWaiting] = useState(false);
+  const [liveStream, setLiveStream] = useState(false);     // a match being played right now
+  const [offline, setOffline] = useState(false);
   const [progressPct, setProgressPct] = useState<number | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const pipelineActiveRef = useRef(false);
@@ -408,7 +420,7 @@ export default function LiveDashboard({ filename, youtubeUrl, rtmpUrl, players, 
   // expects for mutable ball state that survives across RAF ticks.
   const ballCacheRef = useRef<BallSnapshot | null>(null);
 
-  const [pointHints, setPointHints] = useState<PointHint[]>([]);
+  const [autoScore, setAutoScore] = useState<AutoScore | null>(null);
   const frameStore = useRef<Map<number, FramePayload>>(new Map());
   const videoFPS = useRef<number>(8);   // matches CV pipeline default — updated by SSE metadata
   const videoW = useRef<number>(1280);
@@ -568,23 +580,16 @@ export default function LiveDashboard({ filename, youtubeUrl, rtmpUrl, players, 
     canvas.style.height = `${ch}px`;
     canvas.style.left = `${Math.round((rect.width - cw) / 2)}px`;
     canvas.style.top = `${Math.round((rect.height - ch) / 2)}px`;
-    // The video may play faster than this computer can analyse: hold it at the
-    // edge of what has been analysed, and go on once there is some reserve.
-    if (pipelineActiveRef.current && analysedRef.current >= 0) {
+    // Playback never stops for the analysis. If this computer is a little
+    // behind, the video runs slightly slower until there is a reserve again.
+    if (pipelineActiveRef.current && analysedRef.current >= 0 && !video.paused) {
       const ahead = analysedRef.current / videoFPS.current - video.currentTime;
-      if (!video.paused && ahead < 0.25) {
-        waitingRef.current = true;
-        setWaiting(true);
-        video.pause();
-      } else if (waitingRef.current && ahead > 4) {
-        waitingRef.current = false;
-        setWaiting(false);
-        video.play().catch(() => {});
+      const rate = ahead > 3 ? 1 : ahead > 1.5 ? 0.9 : ahead > 0.5 ? 0.75 : 0.6;
+      if (rate < video.playbackRate || ahead > 5 || rate === video.playbackRate) {
+        if (video.playbackRate !== rate) video.playbackRate = rate;
       }
-    } else if (waitingRef.current) {
-      waitingRef.current = false;
-      setWaiting(false);
-      video.play().catch(() => {});
+    } else if (video.playbackRate !== 1) {
+      video.playbackRate = 1;
     }
     // FIX-H16: call renderTrackers on *every* RAF tick so interpolation
     // animates smoothly between 8fps CV payloads at 60fps display. The
@@ -743,9 +748,7 @@ export default function LiveDashboard({ filename, youtubeUrl, rtmpUrl, players, 
       // Transition to "starting" from positioning OR from live (reconnect).
       // Never override "buffering" or "ready" — data is already flowing.
       setPhase(prev =>
-        prev === "positioning" || prev === "live" || prev === "starting"
-          ? "starting"
-          : prev
+        prev === "positioning" || prev === "starting" ? "starting" : prev
       );
       setStartupElapsed(0);
       if (startupTimerRef.current) clearInterval(startupTimerRef.current);
@@ -764,6 +767,7 @@ export default function LiveDashboard({ filename, youtubeUrl, rtmpUrl, players, 
         if (d.fps) videoFPS.current = d.fps;
         if (d.width) videoW.current = d.width;
         if (d.height) videoH.current = d.height;
+        if ((d as any).is_live) setLiveStream(true);
         return;
       }
 
@@ -791,6 +795,8 @@ export default function LiveDashboard({ filename, youtubeUrl, rtmpUrl, players, 
       if (d.type === "status") {
         if (d.message) setPipelineStatus(d.message);
         if (typeof d.progress === "number") setProgressPct(d.progress);
+        if ((d as any).is_live) setLiveStream(true);
+        setOffline(!!(d as any).offline);
         return;
       }
 
@@ -890,7 +896,14 @@ export default function LiveDashboard({ filename, youtubeUrl, rtmpUrl, players, 
         // Keep the whole match, so that seeking back shows the overlay again;
         // only on extremely long sessions drop what lies far behind.
         const evictBefore = currentFrame - Math.round(videoFPS.current * 60);
-        if (evictBefore > 0 && frameStore.current.size > 80000) {
+        if (!videoRef.current) {                   // live picture: nothing to seek back to
+          if (frameStore.current.size > 600) {
+            for (const k of frameStore.current.keys()) {
+              if (k > fn - 300) break;
+              frameStore.current.delete(k);
+            }
+          }
+        } else if (evictBefore > 0 && frameStore.current.size > 80000) {
           for (const k of Array.from(frameStore.current.keys())) {
             if (k < evictBefore) frameStore.current.delete(k);
             else break;
@@ -899,14 +912,8 @@ export default function LiveDashboard({ filename, youtubeUrl, rtmpUrl, players, 
 
         updateAnalytics(payload);
 
-        // Who won a rally is the AI's estimate: offered, not imposed
-        if (Array.isArray(payload.events)) {
-          for (const ev of payload.events as any[]) {
-            if (ev?.type === "point_scored") {
-              const hint: PointHint = { id: `${fn}`, team: ev.scoring_team, reason: ev.reason, time: ev.video_time };
-              setPointHints(prev => prev.some(h => h.id === hint.id) ? prev : [...prev, hint]);
-            }
-          }
+        for (const ev of (payload.events ?? []) as any[]) {
+          if (ev?.type === "score" && ev.score) setAutoScore(ev.score);
         }
 
         if (fn >= 0) {
@@ -940,12 +947,13 @@ export default function LiveDashboard({ filename, youtubeUrl, rtmpUrl, players, 
         return;
       }
       const attempt = reconnectAttemptsRef.current;
-      const MAX_ATTEMPTS = 3;  // reduced from 5 — fail faster, show error sooner
+      // a running match is worth waiting for; only give up early when none is
+      const MAX_ATTEMPTS = pipelineActiveRef.current ? Infinity : 3;
       if (attempt < MAX_ATTEMPTS) {
-        const delay = Math.min(2000 * 2 ** attempt, 16000); // 2s, 4s, 8s
+        const delay = Math.min(1000 * 2 ** Math.min(attempt, 3), 8000); // 1s, 2s, 4s, 8s, 8s…
         reconnectAttemptsRef.current = attempt + 1;
         console.warn(`SSE error (attempt ${attempt + 1}/${MAX_ATTEMPTS}), retrying in ${delay}ms…`);
-        setCvError(`CV pipeline disconnected — reconnecting (attempt ${attempt + 1}/${MAX_ATTEMPTS})…`);
+        if (attempt >= 2) setPipelineStatus("Connection lost, reconnecting");
         reconnectTimerRef.current = setTimeout(() => {
           if (sseVidRef.current) openSSE(sseVidRef.current, sseCardsRef.current, sseMatchIdRef.current ?? undefined);
         }, delay);
@@ -1205,13 +1213,18 @@ export default function LiveDashboard({ filename, youtubeUrl, rtmpUrl, players, 
     setIsPaused(false); isPausedRef.current = false;
     videoRef.current?.play().catch(() => { });
   };
+  // Start by itself as soon as a few seconds are analysed
+  useEffect(() => {
+    if (phase !== "ready" || matchStopped || cvError) return;
+    if (rtmpUrl || liveStream || youtubeUrl) { setPhase("live"); return; }
+    const iv = setInterval(() => {
+      const reserve = analysedRef.current / videoFPS.current - (videoRef.current?.currentTime || 0);
+      if (reserve > 4 || hasCompletedRef.current) { clearInterval(iv); handlePlay(); }
+    }, 250);
+    return () => clearInterval(iv);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [phase, matchStopped, cvError, liveStream, rtmpUrl, youtubeUrl]);
   const handlePause = () => {
-    if (waitingRef.current) {          // user pauses while we wait for the analysis
-      waitingRef.current = false;
-      setWaiting(false);
-      setIsPaused(true); isPausedRef.current = true;
-      return;
-    }
     setIsPaused(v => { isPausedRef.current = !v; return !v; });
     if (!isPaused) videoRef.current?.pause();
     else videoRef.current?.play().catch(() => { });
@@ -1228,8 +1241,6 @@ export default function LiveDashboard({ filename, youtubeUrl, rtmpUrl, players, 
     // mark pipeline inactive, reset the launch guard, and fire-and-forget a
     // backend stop-live call so the backend flushes stats and shuts down.
     videoRef.current?.pause();
-    waitingRef.current = false;
-    setWaiting(false);
     pipelineActiveRef.current = false;
     setMatchStopped(true);
     setPipelineActive(false);
@@ -1604,7 +1615,7 @@ export default function LiveDashboard({ filename, youtubeUrl, rtmpUrl, players, 
           <div>
             <span className="text-sm font-bold">{matchDetails?.title || "Live Match"}</span>
             <span className="text-[10px] text-[#8d8d8d] ml-2">
-              {pipelineActive && isLivePhase ? `⚡ ${pipelineStatus || 'Analysing'}${progressPct != null ? ` · ${Math.round(progressPct)}%` : ''}` : isReady ? "⏸ Ready — press Play" : isLivePhase ? `🔴 LIVE · ${elapsedSec}s` : cvError ? "⚠️ ERROR" : "⏳ LOADING"}
+              {pipelineActive && isLivePhase ? `⚡ ${pipelineStatus || 'Analysing'}${progressPct != null ? ` · ${Math.round(progressPct)}%` : ''}` : isReady ? "Starting…" : isLivePhase ? `🔴 LIVE · ${elapsedSec}s` : cvError ? "⚠️ ERROR" : "⏳ LOADING"}
             </span>
           </div>
         </div>
@@ -1615,7 +1626,7 @@ export default function LiveDashboard({ filename, youtubeUrl, rtmpUrl, players, 
           {!matchStopped ? (
             <>
               {isReady && <button onClick={handlePlay} className="px-3 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold rounded flex items-center gap-1"><Play className="w-3 h-3 fill-current" /> Play</button>}
-              {isLivePhase && <button onClick={handlePause} className="p-1.5 hover:bg-[#262626] rounded">{isPaused ? <Play className="w-4 h-4" /> : <Pause className="w-4 h-4" />}</button>}
+              {isLivePhase && !youtubeUrl && !rtmpUrl && <button onClick={handlePause} className="p-1.5 hover:bg-[#262626] rounded">{isPaused ? <Play className="w-4 h-4" /> : <Pause className="w-4 h-4" />}</button>}
               <button onClick={handleStop} className="p-1.5 hover:bg-red-500/20 text-red-400 rounded"><Square className="w-4 h-4" /></button>
             </>
           ) : (
@@ -1682,21 +1693,19 @@ export default function LiveDashboard({ filename, youtubeUrl, rtmpUrl, players, 
         {/* ── CENTER: video + canvas overlay ── */}
         <div className="flex-1 min-w-0 flex flex-col gap-2 p-3">
           <div className="relative w-full h-full bg-black flex items-center justify-center overflow-hidden">
-            {youtubeUrl ? (
+            {(rtmpUrl || liveStream) && liveMatchId ? (
+              <LiveView matchId={liveMatchId} running={!matchStopped} />
+            ) : youtubeUrl ? (
               <iframe src={videoUrl} className="w-full h-full border-0" title="YouTube"
                 allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture" allowFullScreen />
             ) : rtmpUrl ? (
-              <div className="flex flex-col items-center justify-center bg-[#0a0a0a] gap-2 w-full h-full">
-                <div className="w-2 h-2 rounded-full bg-red-500 animate-pulse" />
-                <span className="text-xs text-[#8d8d8d] font-mono">RTMP LIVE</span>
-                <span className="text-[10px] text-[#525252] max-w-[220px] text-center break-all">{rtmpUrl}</span>
-              </div>
+              <span className="text-xs text-[#8d8d8d]">Connecting to the live picture…</span>
             ) : (
               <video ref={videoRef} src={videoUrl}
                 className="absolute inset-0 w-full h-full object-contain"
                 muted playsInline
                 onPlay={() => { setPhase("live"); setIsPaused(false); }}
-                onPause={() => { if (!waitingRef.current) setIsPaused(true); }}
+                onPause={() => setIsPaused(true)}
                 onTimeUpdate={() => setCurrentTime(videoRef.current?.currentTime || 0)}
               />
             )}
@@ -1715,16 +1724,15 @@ export default function LiveDashboard({ filename, youtubeUrl, rtmpUrl, players, 
                   <div className="w-16 h-16 rounded-full bg-emerald-600 flex items-center justify-center mx-auto cursor-pointer hover:bg-emerald-500 transition-colors" onClick={handlePlay}>
                     <Play className="w-8 h-8 fill-current text-white ml-1" />
                   </div>
-                  <p className="text-emerald-400 font-bold text-sm">{pipelineActive ? "Ready to play" : "Analysis complete"}</p>
-                  {pipelineActive && <p className="text-[#8d8d8d] text-xs">The analysis continues while you watch</p>}
+                  <p className="text-emerald-400 font-bold text-sm">{pipelineActive ? "Starting…" : "Analysis complete"}</p>
                 </div>
               </div>
             )}
 
-            {waiting && (
+            {offline && !matchStopped && (
               <div className="absolute top-3 left-1/2 -translate-x-1/2 flex items-center gap-2 bg-black/80 px-3 py-1.5 rounded" style={{ zIndex: 30 }}>
                 <Loader2 className="w-4 h-4 animate-spin text-[#4589ff]" />
-                <span className="text-xs text-white">Analysing the next seconds…</span>
+                <span className="text-xs text-white">{pipelineStatus || "Reconnecting to the camera"}…</span>
               </div>
             )}
 
@@ -1803,7 +1811,8 @@ export default function LiveDashboard({ filename, youtubeUrl, rtmpUrl, players, 
         {/* ── RIGHT: live score + heatmaps (scrollable) ── */}
         <div className="w-56 xl:w-64 flex-shrink-0 flex flex-col gap-3 overflow-y-auto overflow-x-hidden p-3 border-l border-[#1e1e1e] bg-[#0d0d0d]">
           {/* Live Score Widget */}
-          <ScoreManager hints={pointHints} onHintDone={id => setPointHints(prev => prev.filter(h => h.id !== id))}
+          <ScoreManager auto={autoScore} matchId={pipelineActive ? liveMatchId : null}
+            onCorrected={setAutoScore}
             onScoreChange={s => { scoreRef.current = s; }} />
 
           {/* Player Heatmaps */}
