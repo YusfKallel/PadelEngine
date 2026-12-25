@@ -47,11 +47,11 @@ class Models:
 
 class MatchAnalyzer:
     def __init__(self, models: Models, calibration: list[dict] | None = None,
-                 golden_point: bool | None = None) -> None:
+                 deuce_rule: str | None = None) -> None:
         self.m = models
         self.calibration = calibration if calibration and len(calibration) == 12 else None
         self.players = PlayerTracker()
-        self.score = ScoreKeeper(golden_point)
+        self.score = ScoreKeeper(deuce_rule)
         self.serves = ServeFinder()
         self.serve_count = 0
         self.rally = RallyTracker()

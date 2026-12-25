@@ -7,6 +7,10 @@ game, and the teams change ends after every odd game. So the score is not
 counted point by point. All scores that are still possible are kept, each with
 its probability, and every serve and every rally makes some of them more likely
 and others impossible. The most likely one is shown, and it corrects itself.
+
+Rules: FIP Rules of Padel, valid from 1 January 2026. At 40-40 a match uses one
+of three systems: advantage, golden point (one deciding point at once) or star
+point (at most two advantages, then one deciding point at the third 40-40).
 """
 from __future__ import annotations
 
@@ -18,6 +22,7 @@ from typing import Any, NamedTuple
 from app.cv.court import COURT_W, NET_Y
 
 NAMES = ("0", "15", "30", "40")
+RULES = {"advantage": 0.40, "golden": 0.35, "star": 0.25}     # likelihood when nobody says which
 
 
 class State(NamedTuple):
@@ -26,7 +31,8 @@ class State(NamedTuple):
     pts: tuple[int, int] = (0, 0)     # won in this game; 4-3 = advantage
     server: int = 1                   # team serving this game (first server in a tie-break)
     near: int = 1                     # team on the near side
-    golden: bool = False              # deciding point at 40-40
+    rule: str = "advantage"           # what happens at 40-40, see RULES
+    deuces: int = 0                   # how often this game stood at 40-40 (star point only)
 
     @property
     def tie_break(self) -> bool:
@@ -42,8 +48,15 @@ class State(NamedTuple):
         return self.server if not self.tie_break or ((n + 1) // 2) % 2 == 0 else 3 - self.server
 
     @property
-    def right_side(self) -> bool:
-        return sum(self.pts) % 2 == 0
+    def deciding(self) -> bool:
+        """The next point wins the game, whoever wins it."""
+        return self.pts == (3, 3) and not self.tie_break and (
+            self.rule == "golden" or (self.rule == "star" and self.deuces >= 3))
+
+    @property
+    def right_side(self) -> bool | None:
+        """Serve from the right? None: the receivers choose, so nothing is known."""
+        return None if self.deciding else sum(self.pts) % 2 == 0
 
     def score(self) -> tuple:
         return self.sets, self.games, self.pts
@@ -60,11 +73,12 @@ def play(s: State, team: int) -> State:
             return _game(s, team)
         near = 3 - s.near if (me + opp) % 6 == 0 else s.near
         return s._replace(pts=(me, opp) if team == 1 else (opp, me), near=near)
-    if me >= 4 and (me - opp >= 2 or (s.golden and me == 4)):
+    if s.deciding or (me >= 4 and me - opp >= 2):
         return _game(s, team)
     if me == opp == 4:                   # advantage lost: back to 40-40
         me = opp = 3
-    return s._replace(pts=(me, opp) if team == 1 else (opp, me))
+    deuces = s.deuces + 1 if s.rule == "star" and me == opp == 3 else s.deuces
+    return s._replace(pts=(me, opp) if team == 1 else (opp, me), deuces=deuces)
 
 
 def _game(s: State, team: int) -> State:
@@ -72,8 +86,8 @@ def _game(s: State, team: int) -> State:
     near = 3 - s.near if sum(g) % 2 else s.near
     a, b = max(g), min(g)
     if a == 7 or (a == 6 and b <= 4):
-        return s._replace(sets=(*s.sets, g), games=(0, 0), pts=(0, 0), server=3 - s.server, near=near)
-    return s._replace(games=g, pts=(0, 0), server=3 - s.server, near=near)
+        return s._replace(sets=(*s.sets, g), games=(0, 0), pts=(0, 0), deuces=0, server=3 - s.server, near=near)
+    return s._replace(games=g, pts=(0, 0), deuces=0, server=3 - s.server, near=near)
 
 
 def snapshot(s: State, confidence: float = 1.0) -> dict[str, Any]:
@@ -85,6 +99,7 @@ def snapshot(s: State, confidence: float = 1.0) -> dict[str, Any]:
     return {"sets": [{"t1": a, "t2": b} for a, b in s.sets], "currentSet": {"t1": s.games[0], "t2": s.games[1]},
             "p1": p1, "p2": p2, "tieBreak": s.tie_break, "matchOver": s.over,
             "winnerTeam": (1 if w1 > w2 else 2) if s.over else None,
+            "decidingPoint": s.rule if s.deciding else None,
             "serving": s.serving, "confidence": round(confidence, 2)}
 
 
@@ -99,19 +114,20 @@ class Serve:
 class ScoreKeeper:
     """Feed rallies and serves in time order; read ``snapshot()`` at any time."""
 
-    P_WINNER = 0.75            # how often the end of a rally is read correctly
+    P_WINNER = 0.75            # how often the end of a rally is read correctly, unless it says so itself
+    P_UNRETURNED = 0.65        # no return seen, next point: the server won, or hits were missed
+    P_DOUBLE_FAULT = 0.60      # the same after a fault: more often a double fault
     P_END, P_SIDE, P_TEAM = 0.97, 0.93, 0.85
     P_MISSED = 0.03            # a point nobody noticed
     BEAM = 400
     DEAD_S = 9.0               # without any serve seen, such a pause separates points
 
-    def __init__(self, golden_point: bool | None = None) -> None:
-        g = {True: 1.0, False: 0.0, None: 0.35}[golden_point]
-        self.p: dict[State, float] = {}
-        for server in (1, 2):
-            for golden, w in ((True, g), (False, 1 - g)):
-                if w:
-                    self.p[State(server=server, golden=golden)] = 0.5 * w
+    def __init__(self, rule: str | None = None) -> None:
+        """``rule``: a key of RULES, or None to find out from the match."""
+        rules = {rule: 1.0} if rule in RULES else RULES
+        self.p: dict[State, float] = {State(server=server, rule=r): 0.5 * w
+                                      for server in (1, 2) for r, w in rules.items()}
+        self.fault = False                # the last serve was a fault
         self.rallies: list[dict] = []     # since the last serve / boundary
         self.last_serve: Serve | None = None
         self.points = 0
@@ -147,15 +163,24 @@ class ScoreKeeper:
         shots = sum(r["shots"] for r in self.rallies)
         last = self.rallies[-1]
         w = last["winner_team"]
-        one = 0.5 if w is None else self.P_WINNER if w == 1 else 1 - self.P_WINNER
+        sure = last.get("confidence") or self.P_WINNER
+        one = 0.5 if w is None else sure if w == 1 else 1 - sure
         no_point = 0.45 if shots <= 1 else 0.10 if shots == 2 else 0.02
         prev = self.last_serve
-        if nxt and prev and (nxt.near, nxt.right) != (prev.near, prev.right):
+        moved = bool(nxt and prev and (nxt.near, nxt.right) != (prev.near, prev.right))
+        if moved:
             no_point *= 0.2
+        # a serve that nobody hit back: the server's point, or a double fault
+        server_wins = None
+        if shots <= 1 and w is None and moved:
+            server_wins = 1 - self.P_DOUBLE_FAULT if self.fault else self.P_UNRETURNED
+        self.fault = bool(shots <= 1 and nxt and prev and not moved)
         new: dict[State, float] = defaultdict(float)
         for s, p in self.p.items():
             new[s] += p * no_point
             q = p * (1 - no_point)
+            if server_wins is not None:
+                one = server_wins if s.serving == 1 else 1 - server_wins
             for team, pw in ((1, one), (2, 1 - one)):
                 a = play(s, team)
                 new[a] += q * pw * (1 - self.P_MISSED)
@@ -169,7 +194,7 @@ class ScoreKeeper:
     def _observe(self, o: Serve) -> None:
         for s in self.p:
             f = self.P_END if (s.serving == s.near) == o.near else 1 - self.P_END
-            f *= self.P_SIDE if s.right_side == o.right else 1 - self.P_SIDE
+            f *= 0.5 if s.right_side is None else self.P_SIDE if s.right_side == o.right else 1 - self.P_SIDE
             if o.team is not None:
                 f *= self.P_TEAM if s.serving == o.team else 1 - self.P_TEAM
             self.p[s] *= f
@@ -206,12 +231,18 @@ class ScoreKeeper:
         new: dict[State, float] = defaultdict(float)
         for s, p in self.p.items():               # keep who serves and who is where
             odd = (sum(s.games) + sum(map(sum, s.sets)) - sum(g) - sum(map(sum, done))) % 2
-            new[s._replace(sets=done, games=g, pts=pts, server=3 - s.server if odd else s.server)] += p
+            t = s._replace(sets=done, games=g, pts=pts, deuces=0, server=3 - s.server if odd else s.server)
+            if s.rule == "star" and not tb and min(pts) == 3:
+                # nobody typed how often it was 40-40 already
+                for n, w in ((1, 0.6), (2, 0.25), (3, 0.15)) if pts == (3, 3) else ((1, 0.7), (2, 0.3)):
+                    new[t._replace(deuces=n)] += p * w
+            else:
+                new[t] += p
         self.p = new
         for s in list(self.p):                    # ... but not too stubbornly
             for alt in (s._replace(server=3 - s.server), s._replace(near=3 - s.near)):
                 self.p[alt] = self.p.get(alt, 0.0) + 0.1 * self.p[s]
-        self.rallies = []
+        self.rallies, self.fault = [], False
         self._trim()
 
 

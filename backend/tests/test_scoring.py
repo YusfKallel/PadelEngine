@@ -19,7 +19,68 @@ def test_game_deuce_and_golden_point():
     assert s.pts == (3, 3)
     assert _play(s, 1).pts == (4, 3) and _play(s, 1, 2).pts == (3, 3)
     assert _play(s, 1, 1).games == (1, 0)
-    assert _play(s._replace(golden=True), 2).games == (0, 1)
+    golden = _play(State(rule="golden"), 1, 1, 1, 2, 2, 2)
+    assert golden.deciding and golden.right_side is None     # the receivers choose the side
+    assert _play(golden, 2).games == (0, 1)
+
+
+def test_star_point_comes_at_the_third_deuce():
+    s = _play(State(rule="star"), 1, 1, 1, 2, 2, 2)
+    assert (s.deuces, s.deciding) == (1, False) and _play(s, 1, 1).games == (1, 0)
+    s = _play(s, 1, 2)
+    assert (s.deuces, s.deciding) == (2, False) and _play(s, 2, 2).games == (0, 1)
+    s = _play(s, 2, 1)
+    assert s.pts == (3, 3) and s.deciding and s.right_side is None
+    assert _play(s, 2).games == (0, 1) and _play(s, 1).games == (1, 0)
+    assert _play(s, 2).deuces == 0
+    assert not _play(State(rule="star", games=(6, 6)), *([1, 2] * 5)).deciding    # tie-break: two clear
+
+
+def test_deciding_point_is_shown_and_the_side_is_not_held_against_it():
+    k = ScoreKeeper("golden")
+    k.correct([], {"t1": 0, "t2": 0}, "40", "40")
+    assert k.snapshot()["decidingPoint"] == "golden"
+    odds = lambda right: _odds(k, right)
+    assert odds(True) == pytest.approx(odds(False))
+    a = ScoreKeeper("advantage")
+    a.correct([], {"t1": 0, "t2": 0}, "40", "40")
+    assert a.snapshot()["decidingPoint"] is None
+
+
+def _odds(k, right):
+    import copy
+    c = copy.deepcopy(k)
+    c.serve(Serve(10.0, True, right))
+    return c.best()[1]
+
+
+@pytest.mark.parametrize("rule", ["advantage", "golden", "star"])
+def test_whole_match_in_each_system(rule):
+    for seed in range(3):
+        true, got = _match(seed, rule=rule, given=rule)
+        assert got.sets == true.sets
+    true, got = _match(7, rule=rule)                         # nobody said which system
+    assert got.sets == true.sets
+
+
+def _serve_twice(k, second_right):
+    """Two serves nobody returned, then the line-up for what comes next."""
+    k.serve(Serve(0.0, True, True, 1))
+    for t in (0.0, 9.0):
+        k.rally({"start": t, "end": t + 0.5, "shots": 1, "winner_team": None})
+        k.serve(Serve(t + 8, True, True if t == 0 else second_right, 1))
+    return sum(p for s, p in k.p.items() if s.pts == (1, 0)), sum(p for s, p in k.p.items() if s.pts == (0, 1))
+
+
+def test_unreturned_serve_and_double_fault():
+    k = ScoreKeeper()
+    k.serve(Serve(0.0, True, True, 1))
+    k.rally({"start": 0.0, "end": 0.5, "shots": 1, "winner_team": None})
+    k.serve(Serve(18.0, True, False, 1))
+    won, lost = (sum(p for s, p in k.p.items() if s.pts == x and s.server == 1) for x in ((1, 0), (0, 1)))
+    assert won > lost                                        # straight to the next point: server's
+    won, lost = _serve_twice(ScoreKeeper(), False)
+    assert lost > won                                        # after a fault: receivers'
 
 
 def test_serve_and_ends_follow_the_rules():
@@ -39,14 +100,15 @@ def test_tie_break_and_match_end():
     assert _play(done, *([1] * 24)).over
 
 
-def _match(seed, read=1.0, right=1.0, miss_serve=0.0, faults=0.0):
-    r, true, k, t = random.Random(seed), State(server=1 + seed % 2), ScoreKeeper(), 0.0
+def _match(seed, read=1.0, right=1.0, miss_serve=0.0, faults=0.0, rule="advantage", given=None):
+    r, true, k, t = random.Random(seed), State(server=1 + seed % 2, rule=rule), ScoreKeeper(given), 0.0
     k.P_WINNER = 0.97
     while not true.over:
         while True:
             t += 18
             if r.random() >= miss_serve:
-                k.serve(Serve(t, true.serving == true.near, true.right_side, true.serving))
+                side = r.random() < 0.5 if true.right_side is None else true.right_side
+                k.serve(Serve(t, true.serving == true.near, side, true.serving))
             if r.random() >= faults:
                 break
             k.rally({"start": t, "end": t + 0.5, "shots": 1, "winner_team": None})
