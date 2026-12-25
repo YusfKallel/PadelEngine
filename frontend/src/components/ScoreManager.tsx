@@ -13,6 +13,8 @@ export interface AutoScore {
   matchOver?: boolean;
   winnerTeam?: 1 | 2 | null;
   serving?: 1 | 2;
+  /** the next point decides the game */
+  decidingPoint?: 'golden' | 'star' | null;
   confidence?: number;
 }
 
@@ -90,6 +92,12 @@ export default function ScoreManager({ team1Name = 'Team 1', team2Name = 'Team 2
       {score.matchOver && (
         <div className="p-3 bg-emerald-900/40 border-b border-emerald-500/30 text-center text-emerald-400 font-bold text-sm">
           {score.winnerTeam === 1 ? team1Name : team2Name} wins
+        </div>
+      )}
+
+      {!edit && !score.matchOver && score.decidingPoint && (
+        <div className="py-1.5 border-b border-[#393939] text-center text-[#d8ff3d] font-bold text-[11px]">
+          {score.decidingPoint === 'star' ? 'Star point' : 'Golden point'}: next point wins the game
         </div>
       )}
 
