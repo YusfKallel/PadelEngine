@@ -83,7 +83,9 @@ const ClubDashboard: React.FC = () => {
   const hasDetails = !!(matchTitle.trim());
   const hasSource = !!(videoFile || (youtubeUrl && youtubeValid) || isLiveUrl(rtmpUrl));
   const uploadReady = hasSource && (youtubeUrl ? true : rtmpUrl ? true : uploadState === 'done');
-  const canStartMatch = hasDetails && uploadReady && p1 && p2 && p3 && p4;
+  const slots = [p1, p2, p3, p4];
+  const playersReady = slots.every(Boolean) && new Set(slots).size === 4;   // four different people
+  const canStartMatch = hasDetails && uploadReady && playersReady;
 
   // ── File handling ─────────────────────────────────────────────────────────
 
@@ -247,10 +249,16 @@ const ClubDashboard: React.FC = () => {
           onChange={(e) => onChange(e.target.value)}
           className="w-full bg-[#262626] text-[#f4f4f4] border border-[#393939] focus:border-[#0f62fe] p-3 outline-none transition-colors appearance-none pr-8"
         >
-          <option value="" disabled>Select player...</option>
-          {players.map(p => (
-            <option key={p.id} value={p.id}>{p.name} — LVL {p.skillLevel}</option>
-          ))}
+          <option value="">Select player...</option>
+          {players.map(p => {
+            // Someone already on court can't be chosen for another slot
+            const slot = p.id === value ? -1 : slots.indexOf(p.id);
+            return (
+              <option key={p.id} value={p.id} disabled={slot >= 0}>
+                {p.name} — LVL {p.skillLevel}{slot >= 0 ? ` (Player ${slot + 1})` : ''}
+              </option>
+            );
+          })}
         </select>
         <div className="absolute right-3 top-1/2 -translate-y-1/2 pointer-events-none text-[#525252]">▾</div>
       </div>
@@ -474,7 +482,7 @@ const ClubDashboard: React.FC = () => {
                 <p className="text-sm text-[#8d8d8d] border border-[#393939] px-4 py-2 bg-[#1c1c1c]">Complete Step 1 first</p>
               </div>
             )}
-            <StepHeader num={2} label="Profile Assignment" done={!!(p1 && p2 && p3 && p4)} locked={!hasSource} />
+            <StepHeader num={2} label="Profile Assignment" done={playersReady} locked={!hasSource} />
             <div className="grid grid-cols-1 md:grid-cols-2 gap-x-8 gap-y-5">
               <div className="space-y-4">
                 <div className="bg-[#0f62fe]/10 border border-[#0f62fe]/30 p-2 text-center text-xs font-bold tracking-widest text-[#4589ff]">TEAM 1 — NEAR SIDE</div>
@@ -487,6 +495,9 @@ const ClubDashboard: React.FC = () => {
                 <PlayerSelect label="Player 4 (Right)" value={p4} onChange={setP4} />
               </div>
             </div>
+            {players.length < 4 && (
+              <p className="text-xs text-amber-400">A match needs four different players. Add {4 - players.length} more in the Players section.</p>
+            )}
             <p className="text-xs text-[#525252]">💡 You'll confirm exact court positions after court calibration in the live analysis view.</p>
           </div>
 
