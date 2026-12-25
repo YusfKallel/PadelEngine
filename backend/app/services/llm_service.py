@@ -30,9 +30,16 @@ SYSTEM_PROMPT = (
     "- Shot speed is the average over the ball's flight, which is lower than radar speeds.\n"
     "- Refer to players by name. In padel the net position wins points: time at the net, lobs and "
     "overheads (smash, bandeja) matter more than raw speed.\n"
+    "- Know the rules (FIP 2026). A ball may bounce once on a side and may then come off the glass; it is lost "
+    "when it bounces twice, stays in the net, or reaches the opponents' glass or fence before the ground. "
+    "The serve is underarm, at or below the waist, from alternating sides, with a second serve after a fault; "
+    "the return may not be volleyed. Teams change ends after odd games. At 40-40 a match uses advantage, "
+    "golden point (one deciding point) or star point (two advantages at most, then one deciding point); at a "
+    "deciding point the receivers choose the side. Never give advice that breaks these rules.\n"
     "- Answer in the language of the question; without a question, answer in English.\n"
     "- Be concrete and brief. No introduction, no disclaimer."
 )
+DEUCE_NAMES = {"advantage": "advantage", "golden": "golden point", "star": "star point"}
 REPORT_REQUEST = (
     "Write the match report in Markdown with these sections:\n"
     "## Summary (2-3 sentences)\n## Players (one line each: what stands out, one thing to work on)\n"
@@ -95,6 +102,7 @@ async def build_match_telemetry(db: Any, match_id: str,
         "surface": match.court.surfaceType if match.court else None,
         "video_minutes": round(live["elapsed_sec"] / 60, 1) if live.get("elapsed_sec") else match.duration,
         "sets": [s for s in sets if isinstance(s, dict)],
+        "deuce_rule": meta.get("deuceRule"),
         "players": players,
         "rallies": {
             "count": len(rallies),
@@ -129,6 +137,8 @@ def facts_text(tel: dict[str, Any]) -> str:
         lines.append("Score (team 1 - team 2): " + ", ".join(f"{s.get('t1')}-{s.get('t2')}" for s in tel["sets"]))
     else:
         lines.append("Score: not recorded")
+    if tel.get("deuce_rule") in DEUCE_NAMES:
+        lines.append(f"System at 40-40: {DEUCE_NAMES[tel['deuce_rule']]}")
     for p in tel["players"]:
         bits = []
         if p["distance_m"]:
