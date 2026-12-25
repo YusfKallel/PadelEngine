@@ -336,6 +336,13 @@ async def assign_players_to_match(
     if not match:
         raise HTTPException(status_code=404, detail="Match not found")
 
+    chosen = [member_id for member_id in payload.values() if member_id]
+    if len(set(chosen)) != len(chosen):
+        raise HTTPException(
+            status_code=422,
+            detail="The same player is chosen more than once. Choose a different player for each position.",
+        )
+
     # Persist mapping in metadata so stage 8 can use it regardless of timing
     existing_meta: dict = {}
     raw = dict(match).get("metadata", "{}")
