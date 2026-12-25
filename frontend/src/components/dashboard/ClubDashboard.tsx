@@ -29,6 +29,7 @@ const ClubDashboard: React.FC = () => {
   const [matchLevel, setMatchLevel] = useState('');
   const [matchLocation, setMatchLocation] = useState('');
   const [matchNotes, setMatchNotes] = useState('');
+  const [deuceRule, setDeuceRule] = useState(''); // '' = the AI finds out
 
   // ── Match Setup State ─────────────────────────────────────────────────────
   const [videoFile, setVideoFile] = useState<File | null>(null);
@@ -191,7 +192,7 @@ const ClubDashboard: React.FC = () => {
                 rtmpUrl     : rtmpUrl          || undefined,
                 players     : { p1, p2, p3, p4 },
                 videoFile   : videoFile        || undefined,
-                matchDetails: { title: matchTitle, level: matchLevel, location: matchLocation, notes: matchNotes },
+                matchDetails: { title: matchTitle, level: matchLevel, location: matchLocation, notes: matchNotes, deuceRule },
                 courtId     : firstId,
                 clubId      : resolvedClubId,
               },
@@ -204,7 +205,7 @@ const ClubDashboard: React.FC = () => {
                 filename: uploadedFilename || undefined, youtubeUrl: youtubeUrl || undefined,
                 rtmpUrl: rtmpUrl || undefined, players: { p1, p2, p3, p4 },
                 videoFile: videoFile || undefined,
-                matchDetails: { title: matchTitle, level: matchLevel, location: matchLocation, notes: matchNotes },
+                matchDetails: { title: matchTitle, level: matchLevel, location: matchLocation, notes: matchNotes, deuceRule },
                 courtId: '', clubId: resolvedClubId,
               },
             });
@@ -226,7 +227,7 @@ const ClubDashboard: React.FC = () => {
         rtmpUrl     : rtmpUrl          || undefined,
         players     : { p1, p2, p3, p4 },
         videoFile   : videoFile        || undefined,
-        matchDetails: { title: matchTitle, level: matchLevel, location: matchLocation, notes: matchNotes },
+        matchDetails: { title: matchTitle, level: matchLevel, location: matchLocation, notes: matchNotes, deuceRule },
         courtId     : resolvedCourtId,
         clubId      : resolvedClubId,
       },
@@ -367,6 +368,24 @@ const ClubDashboard: React.FC = () => {
                     className="w-full bg-[#262626] border border-[#393939] focus:border-[#0f62fe] text-white p-3 outline-none text-sm transition-colors"
                   />
                 )}
+              </div>
+              <div className="space-y-1 md:col-span-2">
+                <label htmlFor="deuce-rule" className="text-xs font-semibold text-[#8d8d8d] uppercase tracking-wider">At 40-40</label>
+                <div className="relative">
+                  <select
+                    id="deuce-rule"
+                    value={deuceRule}
+                    onChange={e => setDeuceRule(e.target.value)}
+                    className="w-full bg-[#262626] border border-[#393939] focus:border-[#0f62fe] text-white p-3 outline-none text-sm appearance-none pr-8"
+                  >
+                    <option value="">Detect automatically</option>
+                    <option value="advantage">Advantage: win by two points</option>
+                    <option value="golden">Golden point: the next point wins the game</option>
+                    <option value="star">Star point: two advantages at most, then one deciding point</option>
+                  </select>
+                  <ChevronDown className="absolute right-3 top-1/2 -translate-y-1/2 w-4 h-4 text-[#525252] pointer-events-none" />
+                </div>
+                <p className="text-xs text-[#8d8d8d]">What your club plays when a game reaches 40-40.</p>
               </div>
               <div className="space-y-1 md:col-span-2">
                 <label className="text-xs font-semibold text-[#8d8d8d] uppercase tracking-wider">Notes (optional)</label>

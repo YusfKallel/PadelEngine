@@ -84,7 +84,7 @@ interface Props {
   rtmpUrl?: string;
   players?: { p1: string; p2: string; p3: string; p4: string };
   videoFile?: File | null;
-  matchDetails?: { title?: string; level?: string; location?: string; notes?: string };
+  matchDetails?: { title?: string; level?: string; location?: string; notes?: string; deuceRule?: string };
   courtId?: string;
   clubId?: string;  // pre-resolved by dashboard — skips the court→club lookup entirely
 }
@@ -1071,6 +1071,7 @@ export default function LiveDashboard({ filename, youtubeUrl, rtmpUrl, players, 
             level: matchDetails?.level,
             location: matchDetails?.location,
             notes: matchDetails?.notes,
+            deuceRule: matchDetails?.deuceRule || undefined,
           },
         };
 
