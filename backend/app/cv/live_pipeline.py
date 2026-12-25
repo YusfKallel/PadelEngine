@@ -33,7 +33,7 @@ DEFAULTS: dict[str, Any] = {
     "live_queue_chunks": 10,    # about 5 s of reserve for a live match
     "ball_confidence": 0.5,     # TrackNet's training threshold
     "person_confidence": 0.3,
-    "golden_point": None,       # None = find out from the match itself
+    "deuce_rule": None,         # "advantage", "golden", "star"; None = find out from the match
 }
 CHUNK = 8                       # frames handed over at a time
 
@@ -252,7 +252,7 @@ class LiveCVPipeline:
             Models(person=person, ball=ball, court=court, device=mm.inference_device(),
                    ball_conf=float(self.config["ball_confidence"]),
                    person_conf=float(self.config["person_confidence"])),
-            calibration=self.calibration, golden_point=self.config["golden_point"])
+            calibration=self.calibration, deuce_rule=self.config["deuce_rule"])
 
     # ── source resolution ──────────────────────────────────────────────────
     async def _resolve_source_url(self) -> str:

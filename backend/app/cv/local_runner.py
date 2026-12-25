@@ -37,7 +37,7 @@ class LocalCVRunner:
             video_url=match_row.videoUrl or "",
             # for YouTube the pipeline finds out by itself
             is_live=bool(config.get("is_live", source_type in ("RTMP", "RTSP", "CAMERA", "YOUTUBE"))),
-            config=config,
+            config={"deuce_rule": _obj(match_row.metadata).get("deuceRule"), **config},
             player_mapping=_obj(match_row.metadata).get("playerMapping") or {},
             # the 12 points the user clicked on the calibration screen
             # (False = "detect automatically": ignore points saved for this court)
