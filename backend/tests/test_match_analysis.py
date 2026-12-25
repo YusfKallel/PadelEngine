@@ -10,7 +10,7 @@ import pytest
 
 from app.cv import court
 from app.cv.players import PlayerTracker
-from app.cv.rally import PadelAutoScorer, Sample, clean_ball, find_contacts
+from app.cv.rally import Contact, PadelAutoScorer, RallyTracker, Sample, clean_ball, find_contacts
 
 W, H = 1280, 720
 
@@ -139,6 +139,21 @@ def test_stray_detections_and_static_objects_are_not_the_ball():
     assert clean_ball(tr, 5, W) and not clean_ball(tr, 7, W)
     logo = [Sample(t=i / 15, scene=0, ball=(640.0, 80.0), conf=0.9) for i in range(15)]
     assert not clean_ball(logo, 7, W)
+
+
+@pytest.mark.parametrize("bounces, winner, reason", [
+    ([-1], 1, "winner"), ([-1, -1], 1, "winner"),     # down in the other half
+    ([1], 2, "error"), ([1, -1], 2, "error"),         # own ground first, wherever it goes next
+    ([], None, "undecided"),
+])
+def test_who_won_the_rally(bounces, winner, reason):
+    r = RallyTracker()
+    r.shots = [{"t": 0.0, "side": -1, "team": 2, "player_id": 2}, {"t": 1.0, "side": 1, "team": 1, "player_id": 0}]
+    r.after = [Contact(1.6 + 0.5 * i, (0, 0), 9.0, None, side) for i, side in enumerate(bounces)]
+    ev = r.close(5.0)[0][1]
+    assert (ev["winner_team"], ev["reason"]) == (winner, reason)
+    if winner == 1:
+        assert ev["confidence"] == (0.82 if len(bounces) == 2 else 0.75)
 
 
 # ── scoring ──────────────────────────────────────────────────────────────────

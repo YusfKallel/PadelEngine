@@ -353,22 +353,25 @@ class RallyTracker:
             return []
         last, n = self.shots[-1], len(self.shots)
         out: list[tuple[float, dict]] = []
-        winner, reason = None, "undecided"
-        first = next((c for c in self.after if c.t - last["t"] > 0.15), None)
-        if first is not None and n >= 2 and not (cut and t - last["t"] < 1.0):
-            if first.side != last["side"]:
-                winner, reason = last["team"], "winner"
-            else:
-                winner, reason = 3 - last["team"], "error"
+        winner, reason, sure = None, "undecided", 0.0
+        down = [c for c in self.after if c.t - last["t"] > 0.15]
+        # Glass or fence before the ground also loses the point, but it is not
+        # judged: most bounces go unseen, so it would mostly be a missed bounce.
+        if down and n >= 2 and not (cut and t - last["t"] < 1.0):
+            if down[0].side == last["side"]:                        # net, or never came over
+                winner, reason, sure = 3 - last["team"], "error", 0.75
+            else:                                                   # a second bounce there settles it
+                twice = len(down) > 1 and down[1].side == down[0].side
+                winner, reason, sure = last["team"], "winner", 0.82 if twice else 0.75
         rally = {"start": self.shots[0]["t"], "end": last["t"], "shots": n,
-                 "winner_team": winner, "reason": reason, "last_player": last["player_id"],
+                 "winner_team": winner, "reason": reason, "confidence": sure, "last_player": last["player_id"],
                  "cut": cut}
         if n == 1:                            # a fault, an ace, or a stray hit
             out.append((t, {"type": "single_hit", **{k: rally[k] for k in
-                            ("start", "end", "shots", "winner_team", "reason")}}))
+                            ("start", "end", "shots", "winner_team", "reason", "confidence")}}))
         if n >= 2:
             self.rallies.append(rally)
             out.append((t, {"type": "rally_end", **{k: rally[k] for k in
-                            ("start", "end", "shots", "winner_team", "reason")}}))
+                            ("start", "end", "shots", "winner_team", "reason", "confidence")}}))
         self.shots, self.after, self._last_side = [], [], None
         return out
